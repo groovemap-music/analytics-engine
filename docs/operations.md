@@ -82,12 +82,27 @@ Metrics and traces are bootstrapped by `groovemap-runtime`'s `common.telemetry` 
 | `http.server.request.duration` | histogram, s | `http.route`, `http.response.status_code` | inbound FastAPI requests |
 | `http.client.request.duration` | histogram, s | `server.address`, `http.response.status_code` | outbound calls to `catalog-api` |
 | `db.client.operation.duration` | histogram, s | `db.system.name=postgresql`, `db.operation.name`, and `error.type` on failures | the shared PostgreSQL pool wrapper |
+| `db.client.connection.wait_time` | histogram, s | `db.system.name=postgresql`, `db.client.connection.pool.name=postgresql`, and `error.type` on failures | each pool checkout, excluding the time the connection is held |
+| `db.client.connection.count` | observable gauge, connections | `db.system.name`, `db.client.connection.pool.name`, `db.client.connection.state=idle\|used` | the shared PostgreSQL pool |
+| `db.client.connection.max` | observable gauge, connections | `db.system.name`, `db.client.connection.pool.name` | the shared PostgreSQL pool |
+| `db.client.connection.pending_requests` | observable gauge, requests | `db.system.name`, `db.client.connection.pool.name` | checkouts waiting for a connection |
+| `groovemap.pipeline.pool.connections_closed` | counter | `db.client.connection.pool.name`, `reason=idle\|lifetime` | connections the pool closed on its own |
 | `groovemap.insights.computation.duration` | histogram, s | `computation`, `outcome=success\|failure` | `run_all_computations`, around each scheduled computation |
 | `groovemap.insights.last_success` | observable gauge, unix s | `computation` | in-memory state updated on each successful computation |
 | `groovemap.api.cache` | counter | `outcome=hit\|miss`, `cache=insights` | `InsightsCache.get` on every cache-aside read |
 | `groovemap.insights.computation.duration` | histogram, s | `computation=embedding_pipeline`, `outcome=success\|failure` | `run_embedding_pipeline`, around one embedding-pipeline run (same instrument the scheduled computations above use) |
 | `groovemap.insights.embedding_pipeline.rows_written` | counter, row | none | `run_embedding_pipeline`, after a run completes (0 on a no-op skip) |
 | `groovemap.insights.embedding_pipeline.failures` | counter | none | `run_embedding_pipeline`, when a run raises before completing |
+
+`db.client.operation.duration` and `db.client.connection.wait_time` use seconds-scale bucket boundaries from 0.1 ms to 60 s (`common.runtime_metrics.SECONDS_DURATION_BUCKETS`). This service uses no RabbitMQ, so it emits no `messaging.client.operation.duration`.
+
+### PostgreSQL pool behaviour
+
+All three entry points (the service, the embedding pipeline and the similar-artist job) use `groovemap-runtime`'s `AsyncPostgreSQLPool` with its default lifecycle settings:
+
+- A connection verified in the last 30 seconds is handed out without a `SELECT 1` probe. After a PostgreSQL restart or failover, the first query on such a connection can fail; the pool then discards it and probes the others again on their next checkout. In the scheduler, that fails one computation, and the rest of the cycle continues.
+- The pool's health check closes an idle connection after 30 minutes of age, and closes idle connections above the minimum after 5 minutes unused, then restores the minimum. A checked-out connection is never closed this way, so the embedding run's advisory-lock connection lasts for the whole run.
+- Every connection gets TCP keepalives (30 s idle, 10 s interval, 3 probes) and a 90 s `tcp_user_timeout`, so a vanished peer fails the connection instead of hanging it. These do not limit how long a healthy server may take to run a statement.
 
 ### Runtime metrics
 
@@ -226,4 +241,4 @@ The prefixed namespace starts empty with its own counter at generation 0, so the
 
 Valkey settings are read from `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_PASSWORD` and `VALKEY_PASSWORD_FILE`. An explicitly empty password is honored; a nonempty password `_FILE` path wins and unreadable files fail closed. PostgreSQL fallback behavior is unchanged; key naming is described under [Valkey key prefix](#valkey-key-prefix).
 
-The consumer overrides the database-schema runtime dependency's older runtime source with immutable python-libraries revision `5f35c03f68b0dd2c1955c731886c0ad8d8f9de63`, retaining the existing `neo4j,otel,otel-http,postgres` extras. This selects the Valkey-only runtime without changing the schema producer commit. `groovemap-database-schema` itself is a first-party runtime dependency pinned to database-schema `08106040f3c4d7e6494dfbbc495c43d91a0dfb38`; the similar-artist stage imports its release helpers (see [similar artists](similar_artists.md#pipeline-stage)).
+The consumer overrides the database-schema runtime dependency's older runtime source with immutable python-libraries revision `c440b6f8c23850ab20eb2851d4603cb63a58ce91`, retaining the existing `neo4j,otel,otel-http,postgres` extras. This selects the Valkey-only runtime without changing the schema producer commit. `groovemap-database-schema` itself is a first-party runtime dependency pinned to database-schema `c3a76c9971e7c781d028ba4b488e0073793e755d`; the similar-artist stage imports its release helpers (see [similar artists](similar_artists.md#pipeline-stage)).
