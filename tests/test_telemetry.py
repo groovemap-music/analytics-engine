@@ -10,9 +10,10 @@ connector turns into per-computation call and duration series — mirroring the 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
-from common import telemetry
+from common import AsyncPostgreSQLPool, runtime_metrics, telemetry
 from opentelemetry.sdk.metrics import MeterProvider as SdkMeterProvider
 from opentelemetry.sdk.metrics.export import (
     InMemoryMetricReader,
@@ -143,6 +144,33 @@ class TestLastSuccessGauge:
         attrs = collector.attributes(insights_telemetry.LAST_SUCCESS)
         assert {"computation": "artist_centrality"} in attrs
         assert {"computation": "genre_trends"} in attrs
+
+
+class TestPoolDurationBuckets:
+    """The pinned runtime's pool histograms carry seconds-scale `le` boundaries, not the SDK's millisecond defaults."""
+
+    @pytest.mark.asyncio
+    async def test_a_checkout_records_operation_and_wait_time_in_seconds_scale_buckets(
+        self, collector: Collector, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pool = AsyncPostgreSQLPool(connection_params={}, min_connections=0, max_connections=1)
+        connection = AsyncMock()
+        connection.closed = False
+        monkeypatch.setattr(pool, "_create_connection", AsyncMock(return_value=connection))
+        monkeypatch.setattr(pool, "_test_connection", AsyncMock(return_value=True))
+        runtime_metrics.reset_instruments()
+        try:
+            async with pool.connection():
+                pass
+
+            for name in ("db.client.operation.duration", "db.client.connection.wait_time"):
+                (point,) = collector.points(name)
+                assert tuple(point.explicit_bounds) == runtime_metrics.SECONDS_DURATION_BUCKETS, name
+                assert point.explicit_bounds[0] == 0.0001
+                assert point.explicit_bounds[-1] == 60.0
+        finally:
+            await pool.close()
+            runtime_metrics.reset_instruments()
 
 
 class TestCacheReads:
