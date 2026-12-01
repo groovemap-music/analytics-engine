@@ -11,6 +11,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from common import runtime_metrics
 from common.telemetry import get_meter, provider_generation
 from common.tracing import get_tracer
 
@@ -33,6 +34,23 @@ EMBEDDING_FAILURES = "groovemap.insights.embedding_pipeline.failures"
 
 COMPUTATION_SPAN_PREFIX = "insights"
 CACHE_NAME = "insights"
+
+# Computations are recorded in seconds, so the OpenTelemetry SDK defaults (0, 5, 10, 25, ... meant
+# for milliseconds) would put nearly every run in the first bucket. Start from the runtime's
+# seconds-scale ladder (0.1 ms to 60 s) and extend it above 60 s: rarity runs a little over an
+# hour and the embedding pipeline took about 82 minutes in the September run (docs/embedding_tie_break.md),
+# so those observations need buckets of their own. 21600 s matches the six-hour running-stale threshold.
+COMPUTATION_DURATION_BUCKETS: tuple[float, ...] = (
+    *runtime_metrics.SECONDS_DURATION_BUCKETS,
+    120.0,
+    300.0,
+    600.0,
+    1800.0,
+    3600.0,
+    7200.0,
+    14400.0,
+    21600.0,
+)
 
 _lock = RLock()
 _instruments: dict[str, Any] = {}
@@ -60,6 +78,7 @@ def _build_instruments() -> dict[str, Any]:
             COMPUTATION_DURATION,
             unit="s",
             description="Duration of one scheduled insight computation.",
+            explicit_bucket_boundaries_advisory=list(COMPUTATION_DURATION_BUCKETS),
         ),
         CACHE: meter.create_counter(
             CACHE,

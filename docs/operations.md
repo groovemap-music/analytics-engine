@@ -94,7 +94,7 @@ Metrics and traces are bootstrapped by `groovemap-runtime`'s `common.telemetry` 
 | `groovemap.insights.embedding_pipeline.rows_written` | counter, row | none | `run_embedding_pipeline`, after a run completes (0 on a no-op skip) |
 | `groovemap.insights.embedding_pipeline.failures` | counter | none | `run_embedding_pipeline`, when a run raises before completing |
 
-`db.client.operation.duration` and `db.client.connection.wait_time` use seconds-scale bucket boundaries from 0.1 ms to 60 s (`common.runtime_metrics.SECONDS_DURATION_BUCKETS`). This service uses no RabbitMQ, so it emits no `messaging.client.operation.duration`.
+`db.client.operation.duration` and `db.client.connection.wait_time` use seconds-scale bucket boundaries from 0.1 ms to 60 s (`common.runtime_metrics.SECONDS_DURATION_BUCKETS`). `groovemap.insights.computation.duration` uses the same boundaries extended to 6 hours (`insights.telemetry.COMPUTATION_DURATION_BUCKETS`: 120, 300, 600, 1800, 3600, 7200, 14400 and 21600 s added above 60 s), because scheduled computations such as rarity and the embedding pipeline run for over an hour. This service uses no RabbitMQ, so it emits no `messaging.client.operation.duration`.
 
 ### PostgreSQL pool behaviour
 
