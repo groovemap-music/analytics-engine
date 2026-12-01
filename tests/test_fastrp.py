@@ -333,6 +333,7 @@ class TestSelfTerm:
         expected_by_platform = {
             ("darwin", "arm64"): "2340fe5fd2cc53014c3e551491506ee396f3c8541cea84e74f0233195595a6cc",
             ("linux", "x86_64"): "beefd7eb8fc187b7258f4f8bb1159cd36497a2bb2b7617aa6e301abdeb1c61e5",
+            ("linux", "aarch64"): "2340fe5fd2cc53014c3e551491506ee396f3c8541cea84e74f0233195595a6cc",
         }
         if platform_key not in expected_by_platform:
             pytest.fail(f"no FastRP pre-self digest is registered for {platform_key!r}")
