@@ -105,6 +105,33 @@ class TestComputationDuration:
         assert {"computation": "genre_trends", "outcome": "success"} in attrs
         assert {"computation": "release_rarity", "outcome": "failure"} in attrs
 
+    def test_declares_seconds_scale_boundaries_not_sdk_defaults(self, collector: Collector) -> None:
+        insights_telemetry.record_computation("artist_centrality", 0.03, success=True)
+
+        (point,) = collector.points(insights_telemetry.COMPUTATION_DURATION)
+        assert tuple(point.explicit_bounds) == insights_telemetry.COMPUTATION_DURATION_BUCKETS
+        assert point.explicit_bounds[0] == 0.0001
+        assert point.explicit_bounds[-1] == 21600.0
+
+    def test_a_30_ms_sample_lands_in_the_025_to_50_ms_bucket(self, collector: Collector) -> None:
+        insights_telemetry.record_computation("artist_centrality", 0.03, success=True)
+
+        (point,) = collector.points(insights_telemetry.COMPUTATION_DURATION)
+        bounds = list(point.explicit_bounds)
+        bucket = bounds.index(0.05)
+        assert bounds[bucket - 1] == 0.025
+        assert point.bucket_counts[bucket] == 1
+        assert sum(point.bucket_counts) == 1
+
+    def test_an_hour_long_run_lands_within_the_extended_range(self, collector: Collector) -> None:
+        insights_telemetry.record_computation("release_rarity", 4_920.0, success=True)
+
+        (point,) = collector.points(insights_telemetry.COMPUTATION_DURATION)
+        bounds = list(point.explicit_bounds)
+        bucket = bounds.index(7200.0)
+        assert bounds[bucket - 1] == 3600.0
+        assert point.bucket_counts[bucket] == 1
+
 
 class TestLastSuccessGauge:
     def test_has_no_points_before_any_success(self, collector: Collector) -> None:
