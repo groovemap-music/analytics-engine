@@ -20,11 +20,11 @@ def test_current_ci_and_existing_release_pass_actual_checker() -> None:
 @pytest.mark.parametrize(
     ("workflow", "old", "replacement"),
     [
-        ("ci.yml", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4", "833cb464507678c38ab78bd4718ce697399463e9"),
-        ("ci.yml", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4", "a" * 40),
+        ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"),
+        ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "a" * 40),
         ("ci.yml", "groovemap-music/automation/", "foreign/automation/"),
-        ("release.yml", "833cb464507678c38ab78bd4718ce697399463e9", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"),
-        ("release.yml", "833cb464507678c38ab78bd4718ce697399463e9", "a" * 40),
+        ("release.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "833cb464507678c38ab78bd4718ce697399463e9"),
+        ("release.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "a" * 40),
         ("release.yml", "groovemap-music/automation/", "foreign/automation/"),
     ],
 )
