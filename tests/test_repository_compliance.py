@@ -23,13 +23,40 @@ def test_current_ci_and_existing_release_pass_actual_checker() -> None:
         ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"),
         ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "a" * 40),
         ("ci.yml", "groovemap-music/automation/", "foreign/automation/"),
-        ("release.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "833cb464507678c38ab78bd4718ce697399463e9"),
-        ("release.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "a" * 40),
+        ("release.yml", "63ea12036e3200aaf25c4816499f921ceeb76ffb", "9c0473aa7042f4cd78939d4a4e8254af879c501d"),
+        ("release.yml", "63ea12036e3200aaf25c4816499f921ceeb76ffb", "a" * 40),
+        ("release.yml", "      platforms: linux/amd64,linux/arm64\n", ""),
+        ("release.yml", "platforms: linux/amd64,linux/arm64", "platforms: linux/amd64"),
+        ("release.yml", "just image-context", "just prepare-runtime-wheel"),
         ("release.yml", "groovemap-music/automation/", "foreign/automation/"),
     ],
 )
 def test_actual_checker_rejects_stale_or_foreign_workflow_pins(monkeypatch: pytest.MonkeyPatch, workflow: str, old: str, replacement: str) -> None:
     fixture_path = ROOT / ".github/workflows" / workflow
+    original_read = Path.read_text
+    original = original_read(fixture_path)
+    assert old in original
+    fixture = original.replace(old, replacement)
+
+    def read_fixture(path: Path, *args: object, **kwargs: object) -> str:
+        if path == fixture_path:
+            return fixture
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_fixture)
+    with pytest.raises(AssertionError):
+        _checker_functions()
+
+
+@pytest.mark.parametrize(
+    ("old", "replacement"),
+    [
+        ("image-context: build prepare-runtime-wheel", "image-context: prepare-runtime-wheel"),
+        ("image: image-context", "image: build prepare-runtime-wheel"),
+    ],
+)
+def test_actual_checker_rejects_an_incomplete_or_bypassed_image_context(monkeypatch: pytest.MonkeyPatch, old: str, replacement: str) -> None:
+    fixture_path = ROOT / "Justfile"
     original_read = Path.read_text
     original = original_read(fixture_path)
     assert old in original

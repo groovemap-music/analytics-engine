@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
+AUTOMATION_REVISION = "63ea12036e3200aaf25c4816499f921ceeb76ffb"
 CI_AUTOMATION_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 DATABASE_SCHEMA_REVISION = "c3a76c9971e7c781d028ba4b488e0073793e755d"
@@ -35,6 +35,13 @@ assert "attestations: write" in release
 release_target = re.search(r"groovemap-music/automation/\.github/workflows/reusable-release\.yml@([^\s]+)", release)
 assert release_target is not None and release_target.group(1) == AUTOMATION_REVISION
 assert "secrets: inherit" not in release
+assert re.findall(r"(?m)^      platforms: (.*)$", release) == ["linux/amd64,linux/arm64"]
+# The reusable workflow's native platform jobs run only setup-command and prepare-image-command
+# on a fresh checkout, so that command alone must create the whole image build context.
+assert re.findall(r"(?m)^      prepare-image-command: (.*)$", release) == ["just image-context"]
+justfile = (ROOT / "Justfile").read_text()
+assert re.search(r"(?m)^image-context: build prepare-runtime-wheel$", justfile)
+assert re.search(r"(?m)^image: image-context$", justfile)
 
 private_library_markers = (
     "requires-private-library",
