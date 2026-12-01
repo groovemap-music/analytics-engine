@@ -1,5 +1,6 @@
 """Static regression tests for the repository-owned runtime image."""
 
+import json
 import re
 import shlex
 import shutil
@@ -146,3 +147,117 @@ def test_image_does_not_persist_credential_placeholders() -> None:
         if instruction.startswith("ENV "):
             keys = (assignment.split("=", 1)[0] for assignment in shlex.split(instruction.removeprefix("ENV ")))
             assert not [key for key in keys if SENSITIVE_ENV.search(key)]
+
+
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == context ]]; then
+  if [[ "$2" == ls ]]; then echo default; else echo unix:///test.sock; fi
+  exit 0
+fi
+config_dir=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == --config ]]; then config_dir="${args[i + 1]}"; fi
+done
+RECORD_ARGS="$*" RECORD_CONFIG_DIR="${config_dir}" python3 -I -c '
+import json, os, pathlib
+d = pathlib.Path(os.environ["RECORD_CONFIG_DIR"])
+cfg = d / "config.json"
+out = {
+    "args": os.environ["RECORD_ARGS"],
+    "config": json.loads(cfg.read_text()) if cfg.exists() else None,
+    "entries": sorted(p.name for p in d.iterdir()),
+}
+pathlib.Path(os.environ["RECORD_FILE"]).write_text(json.dumps(out))
+'
+"""
+
+
+def _build_image_repository(tmp_path: Path) -> Path:
+    repository = _image_source_repository(tmp_path)
+    shutil.copy(ROOT / "scripts" / "build-image.sh", repository / "scripts")
+    subprocess.run([GIT, "add", "."], cwd=repository, check=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [
+            GIT,
+            "-c",
+            "user.name=GrooveMap Test",
+            "-c",
+            "user.email=test@groovemap.music",
+            "commit",
+            "--quiet",
+            "-m",
+            "test: add build script",
+        ],
+        cwd=repository,
+        check=True,
+    )
+    return repository
+
+
+def _run_build_image(tmp_path: Path, *, operator_plugins: bool) -> tuple[subprocess.CompletedProcess[str], dict]:
+    repository = _build_image_repository(tmp_path)
+    home = tmp_path / "home"
+    if operator_plugins:
+        (home / ".docker" / "cli-plugins").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Fake docker records its argv and the isolated --config contents seen at invocation time.
+    (bin_dir / "docker").write_text(FAKE_DOCKER, encoding="utf-8")
+    (bin_dir / "uv").write_text("#!/usr/bin/env bash\necho 1.2.3\n", encoding="utf-8")
+    for name in ("docker", "uv"):
+        (bin_dir / name).chmod(0o755)
+    record = tmp_path / "record.json"
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": str(home),
+        "RECORD_FILE": str(record),
+        "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(  # noqa: S603
+        [BASH, "scripts/build-image.sh"],
+        cwd=repository,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, json.loads(record.read_text()) if record.exists() else {}
+
+
+@pytest.mark.parametrize("operator_plugins", [True, False], ids=["homebrew-plugins", "system-plugins"])
+def test_build_image_keeps_buildx_plugin_discovery_without_credentials(tmp_path: Path, operator_plugins: bool) -> None:
+    result, record = _run_build_image(tmp_path, operator_plugins=operator_plugins)
+
+    assert result.returncode == 0, result.stderr
+    assert "buildx build --load" in record["args"]
+    # The isolated config names the operator's plugin dir and nothing else (no credentials),
+    # whether or not that dir exists here; on CI, where plugins live in system dirs, the entry is inert.
+    expected_dir = str(tmp_path / "home" / ".docker" / "cli-plugins")
+    assert record["config"] == {"cliPluginsExtraDirs": [expected_dir]}
+    assert record["entries"] == ["config.json"]
+
+
+def test_build_image_fails_loudly_when_buildx_is_not_discoverable(tmp_path: Path) -> None:
+    repository = _build_image_repository(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Fake docker that cannot find buildx, as with a config that hides the plugin.
+    (bin_dir / "docker").write_text(
+        '#!/usr/bin/env bash\nif [[ "$1" == context ]]; then echo default; exit 0; fi\n'
+        'if [[ "$3" == buildx && "$4" == version ]]; then echo "unknown command: docker buildx" >&2; exit 1; fi\n'
+        "echo legacy-build-attempted >&2; exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "uv").write_text("#!/usr/bin/env bash\necho 1.2.3\n", encoding="utf-8")
+    for name in ("docker", "uv"):
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path)}
+
+    result = subprocess.run(  # noqa: S603
+        [BASH, "scripts/build-image.sh"], cwd=repository, env=env, check=False, capture_output=True, text=True
+    )
+
+    assert result.returncode != 0
+    assert "legacy-build-attempted" not in result.stderr
