@@ -98,7 +98,12 @@ audit:
 prepare-runtime-wheel:
     bash scripts/prepare-runtime-wheel.sh
 
-image: build prepare-runtime-wheel
+# Everything the Dockerfile copies: the project wheel (dist/) and the staged runtime wheels and hashed
+# requirements (.build/). release.yml runs this as prepare-image-command, because each native platform
+# job of a multi-platform release starts from a fresh checkout and does not run release-command.
+image-context: build prepare-runtime-wheel
+
+image: image-context
     bash scripts/build-image.sh
     docker run --rm --entrypoint /app/.venv/bin/python analytics-engine:local -c 'import insights.insights'
     test "$(docker run --rm --entrypoint /usr/bin/id analytics-engine:local -u):$(docker run --rm --entrypoint /usr/bin/id analytics-engine:local -g)" = "1000:1000"
