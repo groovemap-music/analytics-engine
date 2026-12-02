@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.11.0 (2026-12-01)
+
+### Release notes
+
+This release publishes `analytics-engine` as a multi-platform image index covering `linux/amd64` and `linux/arm64`, and the release workflow now attests that index as a whole, so each published tag carries provenance for the index, not only for its platform images. Operators should pin the image index digest when deploying, not a single platform's digest. The reusable release workflow is pinned to the automation revision that adds this attestation.
+
+### Fix
+
+- **image**: keep buildx plugin discovery under isolated docker config
+- **telemetry**: give computation duration histogram seconds-scale buckets
+- **deps**: upgrade groovemap-runtime to python-libraries c440b6f
+
 ## v0.10.0 (2026-11-12)
 
 ### Release notes
