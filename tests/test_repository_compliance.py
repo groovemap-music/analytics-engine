@@ -20,11 +20,11 @@ def test_current_ci_and_existing_release_pass_actual_checker() -> None:
 @pytest.mark.parametrize(
     ("workflow", "old", "replacement"),
     [
-        ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"),
-        ("ci.yml", "9c0473aa7042f4cd78939d4a4e8254af879c501d", "a" * 40),
+        ("ci.yml", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c", "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"),
+        ("ci.yml", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c", "a" * 40),
         ("ci.yml", "groovemap-music/automation/", "foreign/automation/"),
-        ("release.yml", "d55ef787d397054b781473162aa6d475a9f376d9", "9c0473aa7042f4cd78939d4a4e8254af879c501d"),
-        ("release.yml", "d55ef787d397054b781473162aa6d475a9f376d9", "a" * 40),
+        ("release.yml", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c", "d55ef787d397054b781473162aa6d475a9f376d9"),
+        ("release.yml", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c", "a" * 40),
         ("release.yml", "      platforms: linux/amd64,linux/arm64\n", ""),
         ("release.yml", "platforms: linux/amd64,linux/arm64", "platforms: linux/amd64"),
         ("release.yml", "just image-context", "just prepare-runtime-wheel"),
