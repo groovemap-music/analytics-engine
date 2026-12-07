@@ -37,6 +37,7 @@ import structlog
 
 from insights.embeddings.exact_top_k import DEFAULT_BLOCK_ROWS, DEFAULT_K, PhaseProfile
 from insights.embeddings.independent_exact_top_k import compare_stored_top10, independent_top_k
+from insights.postgres_job_env import require_postgres_job_env
 from insights.similar_artists import (
     DEFAULT_MEMORY_BUDGET_BYTES,
     DEFAULT_THREADS,
@@ -306,13 +307,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 async def _load_from_env(args: argparse.Namespace) -> tuple[str, NDArray[np.float16], float, int]:  # pragma: no cover -- needs a live database.
     from common import AsyncPostgreSQLPool, parse_postgres_host_port  # noqa: PLC0415
-    from common.config import _build_postgres_connstr, get_secret  # noqa: PLC0415
+    from common.config import _build_postgres_connstr  # noqa: PLC0415
 
-    username = get_secret("EMBEDDING_PIPELINE_POSTGRES_USERNAME")
-    password = get_secret("EMBEDDING_PIPELINE_POSTGRES_PASSWORD")
-    database = getenv("POSTGRES_DATABASE")
-    if not (username and password and database):
-        raise ValueError("EMBEDDING_PIPELINE_POSTGRES_USERNAME, EMBEDDING_PIPELINE_POSTGRES_PASSWORD and POSTGRES_DATABASE are required")
+    username, password, database = require_postgres_job_env(ValueError)
     host, port = parse_postgres_host_port(_build_postgres_connstr())
     pool = AsyncPostgreSQLPool(
         connection_params={

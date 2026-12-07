@@ -27,7 +27,6 @@ import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from os import getenv
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn
 
@@ -35,6 +34,7 @@ import structlog
 from common import setup_logging
 
 from insights.embedding_pipeline import EMBEDDING_PIPELINE_LOCK_KEY
+from insights.postgres_job_env import require_postgres_job_env
 from insights.similar_artists import (
     DEFAULT_CHECKPOINT_EVERY_S,
     DEFAULT_MEMORY_BUDGET_BYTES,
@@ -445,13 +445,9 @@ async def _connect_and_run(
     args: argparse.Namespace, spool_root: Path, deadline: float | None
 ) -> JobStatus:  # pragma: no cover -- needs a live database.
     from common import AsyncPostgreSQLPool, parse_postgres_host_port  # noqa: PLC0415
-    from common.config import _build_postgres_connstr, get_secret  # noqa: PLC0415
+    from common.config import _build_postgres_connstr  # noqa: PLC0415
 
-    username = get_secret("EMBEDDING_PIPELINE_POSTGRES_USERNAME")
-    password = get_secret("EMBEDDING_PIPELINE_POSTGRES_PASSWORD")
-    database = getenv("POSTGRES_DATABASE")
-    if not (username and password and database):
-        raise UsageError("EMBEDDING_PIPELINE_POSTGRES_USERNAME, EMBEDDING_PIPELINE_POSTGRES_PASSWORD and POSTGRES_DATABASE are required")
+    username, password, database = require_postgres_job_env(UsageError)
     host, port = parse_postgres_host_port(_build_postgres_connstr())
     pool = AsyncPostgreSQLPool(
         connection_params={"host": host, "port": port, "dbname": database, "user": username, "password": password},
