@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.11.1 (2026-12-07)
+
+### Release notes
+
+The similar-artists job and its sizing harness now report a missing Postgres job variable by name: the message lists exactly which of `EMBEDDING_PIPELINE_POSTGRES_USERNAME`, `EMBEDDING_PIPELINE_POSTGRES_PASSWORD` and `POSTGRES_DATABASE` are unset (a secret counts as set when its `<VAR>_FILE` is set). When none of them reached the container, the message says so and points at the scheduler's `[jobs.env]` pass-through (Cronduit 1.3.2 or later). Exit codes are unchanged, and the message carries variable names only, never values. Dependency updates (httpx 0.29.0 and commitizen) are included; no configuration change is needed.
+
+This release publishes `analytics-engine` as a multi-platform image index covering `linux/amd64` and `linux/arm64`. Operators should pin the image index digest when deploying, not a single platform's digest.
+
+### Fix
+
+- **insights**: name the missing job env vars, and flag an absent job env
+
 ## v0.11.0 (2026-12-01)
 
 ### Release notes
