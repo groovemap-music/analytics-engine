@@ -26,6 +26,7 @@ license-files = [
     "THIRD_PARTY_NOTICES.md",
 ]
 dependencies = [
+    "meteorjson[orjson]>=3.13.0,<4",
     "fastapi>=0.143.2",
     "groovemap-database-schema==0.15.1",
     "groovemap-runtime[postgres,otel,otel-http]==0.1.0",
@@ -70,6 +71,11 @@ packages = ["insights"]
 
 [tool.uv]
 exclude-newer = "7 days"
+# Security bridge for contract-pinned runtimes that still import orjson.
+# The maintained codec keeps its API; never install the vulnerable upstream wheel.
+exclude-dependencies = ["orjson"]
+# Admit only the vetted security-fix release; retain the default cooldown otherwise.
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
 override-dependencies = ["groovemap-runtime[neo4j,otel,otel-http,postgres] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
 
 [tool.uv.sources]
