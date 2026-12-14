@@ -56,7 +56,7 @@ assert "relicensing-capable contributor license agreement" in contributing
 dependency_notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
 with (ROOT / "uv.lock").open("rb") as source:
     locked_packages = {package["name"]: package["version"] for package in tomllib.load(source)["package"]}
-for dependency in ("certifi", "orjson", "psycopg", "psycopg-binary"):
+for dependency in ("certifi", "meteorjson", "psycopg", "psycopg-binary"):
     assert f"`{dependency}` {locked_packages[dependency]}" in dependency_notices
 for obligation in ("LGPL-3.0-only", "LGPL-2.1-or-later", "MPL-2.0", "Apache-2.0", "MIT"):
     assert obligation in dependency_notices
