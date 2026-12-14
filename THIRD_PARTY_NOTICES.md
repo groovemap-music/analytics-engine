@@ -7,7 +7,7 @@ The analytics-engine wheel declares dependencies but does not bundle their code.
 ## Reciprocal-license runtime dependencies
 
 - `certifi` 2026.10.19 is licensed under `MPL-2.0` and is included through HTTPX. Source: <https://github.com/certifi/python-certifi>.
-- `orjson` 3.12.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is included through `groovemap-runtime`. Source: <https://github.com/ijl/orjson>.
+- `meteorjson` 3.13.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is included through `groovemap-runtime`. Source: <https://github.com/trailofbits/meteorjson>.
 - `psycopg` 3.3.5 and `psycopg-binary` 3.3.5 are licensed under `LGPL-3.0-only` and are included through the PostgreSQL extra of `groovemap-runtime`. Source: <https://github.com/psycopg/psycopg>.
 
 For MPL-covered files, preserve license and copyright notices and make the source form of any distributed modifications to those files available under MPL-2.0. For the LGPL-covered Psycopg libraries, preserve their notices and license texts, provide the applicable covered source, and do not prevent replacement or reverse engineering for debugging modifications. Reassess these obligations before modifying, statically combining, vendoring, or changing how any covered dependency is distributed.
@@ -17,7 +17,7 @@ For MPL-covered files, preserve license and copyright notices and make the sourc
 - `numpy` 2.5.3 declares `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0`. Source: <https://github.com/numpy/numpy>.
 - `scipy` 1.18.1 is licensed under `BSD-3-Clause`. Source: <https://github.com/scipy/scipy>.
 
-Their binary wheels bundle compiled libraries whose terms are listed in each wheel's own license file: OpenBLAS and LAPACK under BSD terms, the GCC runtime libraries (`libgfortran`, `libgcc`) under `GPL-3.0-or-later WITH GCC-exception-3.1`, and `libquadmath` under `LGPL-2.1-or-later`. The GCC Runtime Library Exception lets programs that use those runtime libraries be distributed under their own terms; the `libquadmath` obligations match the LGPL obligations above. The analytics engine uses these libraries only through NumPy and SciPy and does not modify, vendor, or statically link them. They add no MPL-covered package: `certifi` and `orjson` above were already present, and neither NumPy nor SciPy pulls in `tqdm`.
+Their binary wheels bundle compiled libraries whose terms are listed in each wheel's own license file: OpenBLAS and LAPACK under BSD terms, the GCC runtime libraries (`libgfortran`, `libgcc`) under `GPL-3.0-or-later WITH GCC-exception-3.1`, and `libquadmath` under `LGPL-2.1-or-later`. The GCC Runtime Library Exception lets programs that use those runtime libraries be distributed under their own terms; the `libquadmath` obligations match the LGPL obligations above. The analytics engine uses these libraries only through NumPy and SciPy and does not modify, vendor, or statically link them. They add no MPL-covered package: `certifi` and `meteorjson` above were already present, and neither NumPy nor SciPy pulls in `tqdm`.
 
 The maintainer accepted SciPy's bundling of the GCC runtime (`GPL-3.0-or-later WITH GCC-exception-3.1`) and `libquadmath` (`LGPL-2.1-or-later`) under the license policy on 2026-09-25: the GCC Runtime Library Exception and the pass-through-only usage above mean neither introduces a reciprocal obligation the policy would otherwise block.
 
@@ -28,3 +28,5 @@ The locked development environment also includes `chardet` 5.2.0 under `LGPL-2.1
 ## Other licenses
 
 The remaining locked dependencies primarily use permissive `MIT`, BSD, ISC, Python, or `Apache-2.0` terms. Preserve their copyright, attribution, license, and upstream NOTICE material as required. The release-generated JSON inventory records the exact package versions, declared licenses, upstream URLs, and available license texts for review before distribution.
+
+The `meteorjson-orjson` 0.1.0 compatibility package declares `MPL-2.0` and redirects legacy `orjson` imports in the contract-pinned runtime to the patched codec. Source and license: <https://github.com/trailofbits/meteorjson>. The vulnerable upstream distribution is excluded from the lock and installation. Trail of Bits maintains this compatibility bridge through May 31, 2027.
