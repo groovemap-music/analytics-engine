@@ -88,3 +88,75 @@ class TestSchedulerLoop:
 
         assert received == [mock_cache, mock_cache]
         mock_cache.invalidate_all.assert_not_called()
+
+
+class TestSchedulerRetriesFailedComputations:
+    @pytest.mark.asyncio
+    async def test_failed_computations_rerun_on_backoff_and_only_a_clean_cycle_sets_last_computation(self) -> None:
+        """catalog-api down at cycle start: re-run just the failures soon, not a whole interval later."""
+        from insights import insights as module
+
+        calls: list[object] = []
+        seen_last: list[object] = []
+        sleeps: list[float] = []
+
+        async def mock_run_all(_client: object, _pool: object, **kwargs: object) -> dict[str, int]:
+            calls.append(kwargs.get("only"))
+            seen_last.append(module._last_computation)
+            errors = kwargs["errors"]
+            assert isinstance(errors, dict)
+            if len(calls) == 1:
+                errors.update({"artist_centrality": "down", "release_rarity": "down"})
+                return {"genre_trends": 1}
+            if len(calls) == 2:
+                errors.update({"release_rarity": "down"})
+                return {"artist_centrality": 1}
+            return {"release_rarity": 1}
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(calls) >= 3 and seconds > 3000:
+                raise asyncio.CancelledError
+
+        module._last_computation = None
+        with (
+            patch.object(module, "run_all_computations", side_effect=mock_run_all),
+            patch("asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await module._scheduler_loop(AsyncMock(), AsyncMock(), interval_hours=1)
+
+        assert calls == [None, {"artist_centrality", "release_rarity"}, {"release_rarity"}]
+        # 30 s startup delay, then short, growing backoffs inside the interval, then the interval sleep.
+        assert sleeps[0] == 30
+        assert 0 < sleeps[1] < sleeps[2] < 3600
+        # No cycle with failures counted as a computation; the clean third attempt did.
+        assert seen_last == [None, None, None]
+        assert module._last_computation is not None
+        assert module.get_health_data()["failed_computations"] == []
+
+    @pytest.mark.asyncio
+    async def test_health_reports_failures_and_no_last_computation_while_failing(self) -> None:
+        from insights import insights as module
+
+        async def mock_run_all(_client: object, _pool: object, **kwargs: object) -> dict[str, int]:
+            errors = kwargs["errors"]
+            assert isinstance(errors, dict)
+            errors["genre_trends"] = "catalog-api unreachable"
+            return {}
+
+        async def fake_sleep(seconds: float) -> None:
+            if seconds != 30 and seconds < 3000 and module._failed_computations:
+                raise asyncio.CancelledError
+
+        module._last_computation = None
+        with (
+            patch.object(module, "run_all_computations", side_effect=mock_run_all),
+            patch("asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await module._scheduler_loop(AsyncMock(), AsyncMock(), interval_hours=1)
+
+        health = module.get_health_data()
+        assert health["last_computation"] is None
+        assert health["failed_computations"] == ["genre_trends"]

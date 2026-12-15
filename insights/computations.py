@@ -42,7 +42,7 @@ from insights.telemetry import computation_span, record_computation
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable
+    from collections.abc import Callable, Collection, Coroutine, Iterable
     from datetime import date
     from uuid import UUID
 
@@ -1172,8 +1172,14 @@ async def run_all_computations(
     *,
     milestone_years: list[int] | None = None,
     cache: InsightsCache | None = None,
+    only: Collection[str] | None = None,
+    errors: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Run all insight computations and return row counts per type.
+
+    ``only`` restricts the run to the named computations (the scheduler re-runs just the ones
+    that failed). Failures never stop the others; pass an ``errors`` dict to learn which
+    computations failed (name -> error), since the return value holds only those that succeeded.
 
     With a ``cache``, its generation advances as soon as each computation that may have changed
     its stored rows returns (see :func:`_may_have_changed_rows`), so the endpoints serve the new
@@ -1183,7 +1189,9 @@ async def run_all_computations(
     """
     logger.info("🔄 Starting all insight computations...")
     results: dict[str, int] = {}
-    errors: dict[str, str] = {}
+    if errors is None:
+        errors = {}
+    errors.clear()
 
     computations: list[tuple[str, Callable[[], Coroutine[Any, Any, int]]]] = [
         ("artist_centrality", lambda: compute_and_store_artist_centrality(client, pool)),
@@ -1204,6 +1212,8 @@ async def run_all_computations(
     ]
 
     for name, factory in computations:
+        if only is not None and name not in only:
+            continue
         started = time.perf_counter()
         rows: int | None = None
         try:

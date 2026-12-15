@@ -1277,3 +1277,20 @@ class TestFailedGenerationBump:
         mock_pg_pool.connection.return_value.cursor.return_value.fetchall.return_value = []
         assert await self._top_artists(monkeypatch, mock_pg_pool, cache) == [("Artist 1", 999)]
         await cache.aclose()
+
+
+class TestRunAllComputationsPartialRuns:
+    @pytest.mark.asyncio
+    async def test_only_runs_the_named_computations_and_reports_errors(self) -> None:
+        from insights import computations
+
+        errors: dict[str, str] = {}
+        with (
+            patch.object(computations, "compute_and_store_genre_trends", new=AsyncMock(side_effect=RuntimeError("down"))),
+            patch.object(computations, "compute_and_store_artist_centrality", new=AsyncMock(return_value=3)) as other,
+        ):
+            results = await computations.run_all_computations(AsyncMock(), _make_mock_pool(), only={"genre_trends"}, errors=errors)
+
+        assert results == {}
+        assert list(errors) == ["genre_trends"]
+        other.assert_not_called()
