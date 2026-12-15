@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import contextlib
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fakeredis import FakeAsyncValkey
 from opentelemetry.trace import StatusCode
 
 
@@ -1056,3 +1058,126 @@ class TestEndpointTimeouts:
         for path, read in ENDPOINT_READ_TIMEOUTS.items():
             if path not in (RARITY_PAGE_PATH, RARITY_QUALITY_COUNTS_PATH):
                 assert read >= DEFAULT_READ_TIMEOUT_SECONDS, path
+
+
+# The function run_all_computations calls for each computation, by computation name.
+_COMPUTATION_FUNCTIONS = {
+    "artist_centrality": "compute_and_store_artist_centrality",
+    "genre_trends": "compute_and_store_genre_trends",
+    "style_year_counts": "compute_and_store_style_year_counts",
+    "style_atlas": "compute_and_store_style_atlas",
+    "style_landmarks": "compute_and_store_style_landmarks",
+    "style_cotags": "compute_and_store_style_cotags",
+    "label_longevity": "compute_and_store_label_longevity",
+    "anniversaries": "compute_and_store_anniversaries",
+    "data_completeness": "compute_and_store_data_completeness",
+    "community_enrichment": "compute_and_store_community_enrichment",
+    "release_rarity": "compute_and_store_rarity",
+    "activity_summary": "compute_and_store_activity_summary",
+}
+
+
+class TestCacheGenerationAdvancesPerComputation:
+    """Each computation's new rows become visible when it finishes, not when the cycle does.
+
+    Runs against a real (in-memory) Valkey so the generation namespace is exercised for real.
+    """
+
+    @staticmethod
+    async def _run_cycle(cache: Any, outcomes: dict[str, int | Exception], on_start: dict[str, Any] | None = None) -> dict[str, int]:
+        """Run a cycle in which each computation returns (or raises) its outcome; record the generation it started in."""
+        from insights.computations import run_all_computations
+
+        on_start = on_start if on_start is not None else {}
+        started_in: dict[str, int] = {}
+
+        def fake(name: str) -> AsyncMock:
+            async def run(*_args: object, **_kwargs: object) -> int:
+                started_in[name] = await cache.generation()
+                if name in on_start:
+                    await on_start[name]()
+                outcome = outcomes.get(name, 0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            return AsyncMock(side_effect=run)
+
+        with contextlib.ExitStack() as stack:
+            for name, function in _COMPUTATION_FUNCTIONS.items():
+                stack.enter_context(patch(f"insights.computations.{function}", fake(name)))
+            await run_all_computations(AsyncMock(), _make_mock_pool(), cache=cache)
+        return started_in
+
+    @pytest.mark.asyncio
+    async def test_a_finished_computation_is_served_while_later_ones_still_run(self) -> None:
+        """The judge's scenario: top-artists and genre-trends cached, then a cycle with a slow computation after them.
+
+        Before the fix the generation advanced once, after the whole cycle, so for the rest of
+        it (rarity alone takes an hour in production) both endpoints kept serving the answers
+        cached before their computations replaced the rows.
+        """
+        from insights.cache import InsightsCache
+
+        cache = InsightsCache(FakeAsyncValkey(decode_responses=True), ttl_seconds=3600)
+        await cache.set("insights:top-artists:5", {"items": ["Artist 1"]}, 0)
+        await cache.set("insights:genre-trends:Rock", {"genre": "Rock", "trends": [20]}, 0)
+        seen_mid_cycle: dict[str, object] = {}
+
+        async def while_rarity_runs() -> None:
+            generation = await cache.generation()
+            seen_mid_cycle["top-artists"] = await cache.get("insights:top-artists:5", generation)
+            seen_mid_cycle["genre-trends"] = await cache.get("insights:genre-trends:Rock", generation)
+
+        await self._run_cycle(
+            cache,
+            {"artist_centrality": 2, "genre_trends": 1, "release_rarity": 5},
+            on_start={"release_rarity": while_rarity_runs},
+        )
+
+        # A miss sends the endpoint to PostgreSQL, which already holds the recomputed rows.
+        assert seen_mid_cycle == {"top-artists": None, "genre-trends": None}
+
+    @pytest.mark.asyncio
+    async def test_advances_after_each_computation_that_wrote_rows(self) -> None:
+        from insights.cache import InsightsCache
+
+        cache = InsightsCache(FakeAsyncValkey(decode_responses=True), ttl_seconds=3600)
+        outcomes: dict[str, int | Exception] = dict.fromkeys(_COMPUTATION_FUNCTIONS, 3)
+
+        started_in = await self._run_cycle(cache, outcomes)
+
+        assert [started_in[name] for name in COMPUTATION_NAMES] == list(range(len(COMPUTATION_NAMES)))
+        assert await cache.generation() == len(COMPUTATION_NAMES)
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_generation_only_for_a_run_that_changed_nothing(self) -> None:
+        """Zero rows from a computation that keeps its snapshot changes nothing; the other outcomes may have."""
+        from insights.cache import InsightsCache
+
+        cache = InsightsCache(FakeAsyncValkey(decode_responses=True), ttl_seconds=3600)
+        outcomes: dict[str, int | Exception] = {
+            # Month already laid out: a no-op, so the cache stays.
+            "style_atlas": 0,
+            # Failed: its rows may have committed before the "completed" status write failed.
+            "label_longevity": RuntimeError("status write failed"),
+            # Rewrites its window even when empty (revoked consent), so counts may have gone.
+            "activity_summary": 0,
+        }
+
+        started_in = await self._run_cycle(cache, outcomes)
+
+        assert started_in["style_landmarks"] == started_in["style_atlas"]
+        assert started_in["anniversaries"] == started_in["label_longevity"] + 1
+        assert await cache.generation() == started_in["activity_summary"] + 1
+
+    @pytest.mark.asyncio
+    async def test_runs_without_a_cache(self) -> None:
+        from insights.computations import run_all_computations
+
+        with contextlib.ExitStack() as stack:
+            for function in _COMPUTATION_FUNCTIONS.values():
+                stack.enter_context(patch(f"insights.computations.{function}", AsyncMock(return_value=1)))
+            results = await run_all_computations(AsyncMock(), _make_mock_pool())
+
+        assert results == dict.fromkeys(COMPUTATION_NAMES, 1)

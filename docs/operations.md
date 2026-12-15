@@ -143,7 +143,7 @@ stateDiagram-v2
     ReadyWithoutCache --> Computing: first 30-second delay or interval elapsed
     ReadyWithCache --> Computing: first 30-second delay or interval elapsed
     Computing --> ReadyWithoutCache: cycle returns; results and statuses recorded
-    Computing --> ReadyWithCache: cycle returns; cache generation advanced
+    Computing --> ReadyWithCache: cycle returns; cache generation advanced after each computation that changed rows
     Computing --> WaitingAfterFatalError: cycle-level exception
     WaitingAfterFatalError --> Computing: next interval
     ReadyWithoutCache --> Stopping: shutdown requested
