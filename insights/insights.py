@@ -81,6 +81,10 @@ _valkey: aiovalkey.Valkey | None = None
 _cache: InsightsCache | None = None
 _scheduler_task: asyncio.Task[None] | None = None
 _last_computation: datetime | None = None
+_failed_computations: list[str] = []
+# Failed computations are re-run after this long, doubling up to the cap, within the interval.
+RETRY_BACKOFF_BASE_S = float(os.getenv("INSIGHTS_RETRY_BACKOFF_S", "60"))
+RETRY_BACKOFF_MAX_S = 900.0
 
 
 def get_health_data() -> dict[str, Any]:
@@ -89,7 +93,9 @@ def get_health_data() -> dict[str, Any]:
         "service": SERVICE_NAME,
         "status": "healthy" if _pool and _http_client else "starting",
         "timestamp": datetime.now(UTC).isoformat(),
+        # Set only by a cycle in which every computation succeeded.
         "last_computation": _last_computation.isoformat() if _last_computation else None,
+        "failed_computations": list(_failed_computations),
     }
 
 
@@ -100,27 +106,53 @@ async def _scheduler_loop(
     milestone_years: list[int] | None = None,
     cache: InsightsCache | None = None,
 ) -> None:
-    """Run insight computations on a recurring schedule."""
-    global _last_computation
+    """Run insight computations on a recurring schedule.
+
+    A computation that fails (catalog-api not up yet, a restart mid-cycle) is re-run on a short
+    backoff inside the interval instead of waiting a whole interval for the next cycle. Only the
+    failed ones are re-run, and ``last_computation`` advances only once a cycle has no failure.
+    """
+    global _last_computation, _failed_computations
     interval_seconds = interval_hours * 3600
+    loop = asyncio.get_running_loop()
 
     await asyncio.sleep(30)
 
     while True:
-        cycle_start = asyncio.get_running_loop().time()
-        try:
-            logger.info("🔄 Scheduler: starting insight computations...")
-            # The cache generation advances inside, after each computation that changed rows,
-            # so a finished computation's results are served without waiting for the cycle.
-            await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache)
-            _last_computation = datetime.now(UTC)
-            logger.info("✅ Scheduler: computations complete", next_run_hours=interval_hours)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("❌ Scheduler: computation cycle failed, will retry next interval")
+        cycle_start = loop.time()
+        pending: set[str] | None = None  # None = run everything
+        attempt = 0
+        while True:
+            errors: dict[str, str] = {}
+            try:
+                logger.info("🔄 Scheduler: starting insight computations...", attempt=attempt + 1, only=sorted(pending) if pending else None)
+                # The cache generation advances inside, after each computation that changed rows,
+                # so a finished computation's results are served without waiting for the cycle.
+                await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache, only=pending, errors=errors)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("❌ Scheduler: computation cycle failed")
+                errors = dict.fromkeys(pending, "cycle failed") if pending else {"*": "cycle failed"}
 
-        elapsed = asyncio.get_running_loop().time() - cycle_start
+            if not errors:
+                _failed_computations = []
+                _last_computation = datetime.now(UTC)
+                logger.info("✅ Scheduler: computations complete", next_run_hours=interval_hours)
+                break
+
+            pending = set(errors) if "*" not in errors else None
+            _failed_computations = sorted(errors)
+            backoff = min(RETRY_BACKOFF_BASE_S * 2**attempt, RETRY_BACKOFF_MAX_S)
+            attempt += 1
+            remaining = interval_seconds - (loop.time() - cycle_start)
+            if remaining <= backoff:
+                logger.error("❌ Scheduler: computations still failing at the end of the interval", failed=_failed_computations)
+                break
+            logger.warning("⚠️ Scheduler: re-running failed computations after backoff", failed=_failed_computations, retry_in_s=backoff)
+            await asyncio.sleep(backoff)
+
+        elapsed = loop.time() - cycle_start
         sleep_time = max(0, interval_seconds - elapsed)
         await asyncio.sleep(sleep_time)
 
