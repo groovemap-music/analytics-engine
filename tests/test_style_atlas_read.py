@@ -424,7 +424,8 @@ class TestValkeyDown:
         assert response.status_code == 200
         assert response.json()["month"] == "2026-10-01"
         assert [style["style"] for style in response.json()["styles"]] == ["Ambient", "Shoegaze"]
-        broken_valkey.set.assert_awaited_once()
+        # The generation could not be read, so nothing is written into a guessed one.
+        broken_valkey.set.assert_not_awaited()
 
     def test_serves_from_postgres_with_no_cache_configured(self, test_client: TestClient, mock_pg_pool: MagicMock) -> None:
         import insights.insights as module

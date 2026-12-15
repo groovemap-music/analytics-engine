@@ -168,6 +168,10 @@ async def _initialize_cache(config: InsightsConfig) -> tuple[aiovalkey.Valkey | 
         logger.info("✅ Valkey cache initialized", ttl_hours=config.schedule_hours)
         if config.valkey_legacy_keys == "migrate":
             await cache.purge_legacy_keys()
+        # A bump owed by a previous process died with it, and that process may have committed
+        # rows its cached answers predate. Start in a fresh generation; a failure here is owed
+        # and retried like any other (the cache is bypassed until it succeeds).
+        await cache.invalidate_all()
         return valkey_client, cache
     except Exception:
         logger.warning("⚠️ Valkey unavailable — caching disabled, falling back to PostgreSQL")
@@ -184,12 +188,16 @@ async def _shutdown_runtime(
     http_client: httpx.AsyncClient | None,
     pool: AsyncPostgreSQLPool | None,
     health_server: HealthServer,
+    cache: InsightsCache | None = None,
 ) -> None:
     """Release runtime resources in dependency order."""
     if scheduler_task:
         scheduler_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await scheduler_task
+    if cache:
+        # Its retry of an owed generation bump uses the Valkey client closed next.
+        await cache.aclose()
     if valkey_client:
         await valkey_client.aclose()
     if http_client:
@@ -242,7 +250,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     yield
 
     logger.info("🔧 Analytics engine shutting down...")
-    await _shutdown_runtime(_scheduler_task, _valkey, _http_client, _pool, health_srv)
+    await _shutdown_runtime(_scheduler_task, _valkey, _http_client, _pool, health_srv, _cache)
     logger.info("✅ Analytics engine stopped")
 
 

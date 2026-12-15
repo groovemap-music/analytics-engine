@@ -139,7 +139,7 @@ Attribute values are a closed, low-cardinality set — never ids, hosts, or free
 stateDiagram-v2
     [*] --> Starting
     Starting --> ReadyWithoutCache: PostgreSQL and catalog ready; Valkey unavailable
-    Starting --> ReadyWithCache: PostgreSQL, catalog, and Valkey ready
+    Starting --> ReadyWithCache: PostgreSQL, catalog, and Valkey ready; cache generation advanced
     ReadyWithoutCache --> Computing: first 30-second delay or interval elapsed
     ReadyWithCache --> Computing: first 30-second delay or interval elapsed
     Computing --> ReadyWithoutCache: cycle returns; results and statuses recorded
@@ -154,7 +154,7 @@ stateDiagram-v2
 
 The 30-second first-run delay is fixed in the scheduler (`asyncio.sleep(30)` in `insights/insights.py`) and is not configurable. The interval between later cycles is set by `INSIGHTS_SCHEDULE_HOURS`.
 
-`ReadyWithCache` and `ReadyWithoutCache` are explanatory states in this diagram, not health payload values: both report `status=healthy` because PostgreSQL and the catalog client are ready. Valkey failure disables caching without preventing service startup. Within a cycle, each failed computation records failure and the remaining computations continue; the scheduler's cycle-level error path is reserved for an exception that escapes that coordinator. Shutdown cancels the scheduler, closes Valkey, HTTP, and PostgreSQL resources, stops the health listener, and flushes telemetry.
+`ReadyWithCache` and `ReadyWithoutCache` are explanatory states in this diagram, not health payload values: both report `status=healthy` because PostgreSQL and the catalog client are ready. Valkey failure disables caching without preventing service startup. A cache generation bump that fails is retried in the background until it succeeds, and the cache is bypassed meanwhile (see [cache consistency](architecture.md#cache-consistency)); the log says `Cache generation bump failed — bypassing the cache until a retry succeeds`, then `Owed cache generation bump made good` once it has. Within a cycle, each failed computation records failure and the remaining computations continue; the scheduler's cycle-level error path is reserved for an exception that escapes that coordinator. Shutdown cancels the scheduler and any pending bump retry, closes Valkey, HTTP, and PostgreSQL resources, stops the health listener, and flushes telemetry.
 
 ## Running the rarity computation
 

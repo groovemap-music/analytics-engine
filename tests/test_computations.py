@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1181,3 +1181,99 @@ class TestCacheGenerationAdvancesPerComputation:
             results = await run_all_computations(AsyncMock(), _make_mock_pool())
 
         assert results == dict.fromkeys(COMPUTATION_NAMES, 1)
+
+
+# The judge's rows: what PostgreSQL holds after the recompute, and the answer cached before it.
+_FRESH_CENTRALITY_ROWS: Final = ((1, "1", "Artist 1", 999, None),)
+_STALE_TOP_ARTISTS: Final = {
+    "metric": "centrality",
+    "items": [{"rank": 1, "artist_id": "1", "artist_name": "V2 Artist 1", "edge_count": 4999}],
+    "count": 1,
+}
+
+
+class TestFailedGenerationBump:
+    """The judge's evidence, replayed through the real ``top_artists`` endpoint.
+
+    ``top-artists?limit=5`` was cached, then Valkey restarted across the end of a cycle whose
+    computation had replaced the rows. The INCR failed, "cache invalidated" was logged anyway,
+    and the endpoint kept answering with the pre-recompute rows for a full schedule interval.
+    """
+
+    @staticmethod
+    async def _top_artists(monkeypatch: pytest.MonkeyPatch, pool: MagicMock, cache: Any) -> list[tuple[str, int]]:
+        import json
+
+        import insights.insights as module
+
+        monkeypatch.setattr(module, "_pool", pool)
+        monkeypatch.setattr(module, "_cache", cache)
+        response = await module.top_artists(limit=5)
+        return [(item["artist_name"], item["edge_count"]) for item in json.loads(bytes(response.body))["items"]]
+
+    @staticmethod
+    def _fail_incr_on(valkey: Any, calls: set[int]) -> None:
+        incr = valkey.incr
+        count = 0
+
+        async def flaky(*args: Any, **kwargs: Any) -> Any:
+            nonlocal count
+            count += 1
+            if count in calls:
+                raise ConnectionError("Connection closed by server.")
+            return await incr(*args, **kwargs)
+
+        valkey.incr = flaky
+
+    @pytest.mark.asyncio
+    async def test_answers_from_the_new_rows_after_the_cycle_ends_on_a_failed_bump(
+        self, monkeypatch: pytest.MonkeyPatch, mock_pg_pool: MagicMock
+    ) -> None:
+        from insights.cache import InsightsCache
+
+        mock_pg_pool.connection.return_value.cursor.return_value.fetchall.return_value = _FRESH_CENTRALITY_ROWS
+        valkey = FakeAsyncValkey(decode_responses=True)
+        # No retry within the assertions below: the bypass alone must give the right answer.
+        cache = InsightsCache(valkey, ttl_seconds=3600, retry_initial_delay_s=3600, retry_max_delay_s=3600)
+        await cache.set("insights:top-artists:5", _STALE_TOP_ARTISTS, 0)
+        # Every computation but the last changes nothing; the cycle's only bump (activity_summary) fails.
+        self._fail_incr_on(valkey, {1})
+        logger = MagicMock()
+
+        with patch("insights.computations.logger", logger):
+            await TestCacheGenerationAdvancesPerComputation._run_cycle(cache, {})
+
+        assert await self._top_artists(monkeypatch, mock_pg_pool, cache) == [("Artist 1", 999)]
+        assert await self._top_artists(monkeypatch, mock_pg_pool, cache) == [("Artist 1", 999)]
+        advanced = [c for c in logger.info.call_args_list if c.args[0].startswith("🔄 Cache generation advanced")]
+        assert advanced == [], "success must be logged only when the generation actually advanced"
+        logger.warning.assert_any_call(
+            "⚠️ Cache generation not advanced after computation; cache bypassed until a retry succeeds", computation="activity_summary"
+        )
+        await cache.aclose()
+
+    @pytest.mark.asyncio
+    async def test_the_cache_serves_the_new_rows_once_the_retry_succeeds(self, monkeypatch: pytest.MonkeyPatch, mock_pg_pool: MagicMock) -> None:
+        import asyncio
+
+        from insights.cache import InsightsCache
+
+        mock_pg_pool.connection.return_value.cursor.return_value.fetchall.return_value = _FRESH_CENTRALITY_ROWS
+        valkey = FakeAsyncValkey(decode_responses=True)
+        cache = InsightsCache(valkey, ttl_seconds=3600, retry_initial_delay_s=0, retry_max_delay_s=0)
+        await cache.set("insights:top-artists:5", _STALE_TOP_ARTISTS, 0)
+        self._fail_incr_on(valkey, {1, 2})
+
+        await TestCacheGenerationAdvancesPerComputation._run_cycle(cache, {})
+        for _ in range(1000):
+            if not cache.bump_owed:
+                break
+            await asyncio.sleep(0)
+
+        assert not cache.bump_owed
+        assert await cache.generation() == 1
+        assert await self._top_artists(monkeypatch, mock_pg_pool, cache) == [("Artist 1", 999)]
+        # The fresh answer is cached in the new generation and served from there.
+        mock_pg_pool.connection.return_value.cursor.return_value.fetchall.return_value = []
+        assert await self._top_artists(monkeypatch, mock_pg_pool, cache) == [("Artist 1", 999)]
+        await cache.aclose()

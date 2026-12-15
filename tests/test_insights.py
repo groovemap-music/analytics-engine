@@ -617,6 +617,8 @@ class TestLifespan:
         mock_health_srv.stop = MagicMock()
 
         mock_cache = MagicMock()
+        mock_cache.invalidate_all = AsyncMock(return_value=True)
+        mock_cache.aclose = AsyncMock()
 
         mock_config = MagicMock()
         mock_config.postgres_host = "localhost:5432"
@@ -649,9 +651,12 @@ class TestLifespan:
                 mock_health_srv.start_background.assert_called_once()
                 mock_pool.initialize.assert_awaited_once()
                 assert _module._cache is mock_cache
+                # A bump owed by a previous process is not lost: startup advances the generation.
+                mock_cache.invalidate_all.assert_awaited_once_with()
                 mock_setup_logging.assert_called_once_with("analytics-engine", log_file=Path("/logs/analytics-engine.log"))
 
             # Verify shutdown
+            mock_cache.aclose.assert_awaited_once_with()
             mock_health_srv.stop.assert_called_once()
             mock_pool.close.assert_awaited_once()
 
