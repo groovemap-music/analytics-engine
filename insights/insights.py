@@ -98,7 +98,7 @@ async def _scheduler_loop(
     pool: Any,
     interval_hours: int = 24,
     milestone_years: list[int] | None = None,
-    cache: Any | None = None,
+    cache: InsightsCache | None = None,
 ) -> None:
     """Run insight computations on a recurring schedule."""
     global _last_computation
@@ -110,11 +110,10 @@ async def _scheduler_loop(
         cycle_start = asyncio.get_running_loop().time()
         try:
             logger.info("🔄 Scheduler: starting insight computations...")
-            await run_all_computations(client, pool, milestone_years=milestone_years)
+            # The cache generation advances inside, after each computation that changed rows,
+            # so a finished computation's results are served without waiting for the cycle.
+            await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache)
             _last_computation = datetime.now(UTC)
-            if cache:
-                await cache.invalidate_all()
-                logger.info("✅ Scheduler: cache invalidated after computation")
             logger.info("✅ Scheduler: computations complete", next_run_hours=interval_hours)
         except asyncio.CancelledError:
             raise

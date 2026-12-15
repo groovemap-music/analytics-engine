@@ -46,6 +46,8 @@ if TYPE_CHECKING:
     from datetime import date
     from uuid import UUID
 
+    from insights.cache import InsightsCache
+
 
 logger = structlog.get_logger(__name__)
 P = ParamSpec("P")
@@ -1146,13 +1148,39 @@ async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: An
     return len(rows)
 
 
+# Computations that replace their stored rows even when they report none written. The activity
+# summary rewrites its whole window on an empty result (see `_store_activity_summary`), so a run
+# that summarises nothing can still remove counts a cached answer holds.
+_REWRITES_WHEN_EMPTY: Final = frozenset({"activity_summary"})
+
+
+def _may_have_changed_rows(name: str, rows: int | None) -> bool:
+    """Whether computation ``name``'s run, which reported ``rows`` (``None``: it failed), may have changed stored rows.
+
+    Only a run known to have changed nothing keeps the cache generation: one that completed with
+    zero rows, from a computation that leaves its previous snapshot intact when it has nothing to
+    write. A failed run counts as a possible change, because "failed" does not prove its
+    transaction rolled back: one whose rows committed and whose ``completed`` status write then
+    failed is reported as failed too.
+    """
+    return rows is None or rows > 0 or name in _REWRITES_WHEN_EMPTY
+
+
 async def run_all_computations(
     client: httpx.AsyncClient,
     pool: Any,
     *,
     milestone_years: list[int] | None = None,
+    cache: InsightsCache | None = None,
 ) -> dict[str, int]:
-    """Run all insight computations and return row counts per type."""
+    """Run all insight computations and return row counts per type.
+
+    With a ``cache``, its generation advances as soon as each computation that may have changed
+    its stored rows returns (see :func:`_may_have_changed_rows`), so the endpoints serve the new
+    rows from then on. Advancing once at the end of the cycle instead would keep every earlier
+    computation's fresh rows behind the previous generation's cached answers for the rest of
+    the cycle, which in production includes the hour-long rarity walk.
+    """
     logger.info("🔄 Starting all insight computations...")
     results: dict[str, int] = {}
     errors: dict[str, str] = {}
@@ -1177,19 +1205,24 @@ async def run_all_computations(
 
     for name, factory in computations:
         started = time.perf_counter()
+        rows: int | None = None
         try:
             # The `insights {computation}` root span wraps exactly what the duration histogram
             # measures, so a slow computation is attributable to the calls it made. The
             # exception is re-raised through the span (which marks it ERROR) and caught here,
             # because one failed computation must not stop the remaining ones.
             with computation_span(name):
-                results[name] = await factory()
+                results[name] = rows = await factory()
         except Exception as e:
             record_computation(name, time.perf_counter() - started, success=False)
             logger.error("❌ Computation failed — continuing with remaining computations", computation=name, error=describe_exception(e))
             errors[name] = describe_exception(e)
         else:
             record_computation(name, time.perf_counter() - started, success=True)
+        if cache is not None and _may_have_changed_rows(name, rows):
+            # Never raises: a Valkey failure is logged and leaves the cache to its TTL.
+            await cache.invalidate_all()
+            logger.info("🔄 Cache generation advanced after computation", computation=name)
 
     total = sum(results.values())
     logger.info("✅ All insight computations complete", total_rows=total, breakdown=results, failed=list(errors.keys()) or None)

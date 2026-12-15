@@ -59,18 +59,23 @@ class TestSchedulerLoop:
         assert call_count == 2
 
     @pytest.mark.asyncio
-    async def test_invalidates_cache_after_computation(self) -> None:
+    async def test_hands_the_cache_to_the_computations_instead_of_invalidating_at_cycle_end(self) -> None:
+        """The generation advances per computation inside the cycle, not once after it.
+
+        A single invalidation after ``run_all_computations`` returned hid every finished
+        computation's new rows behind the old generation's cached answers until the last
+        computation (hour-long rarity among them) was done.
+        """
         from insights.insights import _scheduler_loop
 
         mock_client = AsyncMock()
         mock_pool = AsyncMock()
         mock_cache = AsyncMock()
-        call_count = 0
+        received: list[object] = []
 
-        async def mock_run_all(_client: object, _pool: object, **_kwargs: object) -> dict[str, int]:
-            nonlocal call_count
-            call_count += 1
-            if call_count >= 2:
+        async def mock_run_all(_client: object, _pool: object, **kwargs: object) -> dict[str, int]:
+            received.append(kwargs.get("cache"))
+            if len(received) >= 2:
                 raise asyncio.CancelledError
             return {"test": 1}
 
@@ -81,4 +86,5 @@ class TestSchedulerLoop:
         ):
             await _scheduler_loop(mock_client, mock_pool, interval_hours=1, cache=mock_cache)
 
-        mock_cache.invalidate_all.assert_called_once()
+        assert received == [mock_cache, mock_cache]
+        mock_cache.invalidate_all.assert_not_called()
