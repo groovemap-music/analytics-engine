@@ -1220,9 +1220,12 @@ async def run_all_computations(
         else:
             record_computation(name, time.perf_counter() - started, success=True)
         if cache is not None and _may_have_changed_rows(name, rows):
-            # Never raises: a Valkey failure is logged and leaves the cache to its TTL.
-            await cache.invalidate_all()
-            logger.info("🔄 Cache generation advanced after computation", computation=name)
+            # Never raises. A failed bump is owed: the cache is bypassed until a background retry
+            # advances the generation, so the endpoints answer from these rows either way.
+            if await cache.invalidate_all():
+                logger.info("🔄 Cache generation advanced after computation", computation=name)
+            else:
+                logger.warning("⚠️ Cache generation not advanced after computation; cache bypassed until a retry succeeds", computation=name)
 
     total = sum(results.values())
     logger.info("✅ All insight computations complete", total_rows=total, breakdown=results, failed=list(errors.keys()) or None)
