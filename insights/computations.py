@@ -313,17 +313,26 @@ async def _fetch_from_api(
     return items
 
 
+# How many rows each ranking stores, and so the most its read endpoint can ever serve. The endpoints'
+# ``limit`` maximum is these constants, so a caller is never offered rows that were not stored.
+TOP_ARTISTS_STORED = 100
+LABEL_LONGEVITY_STORED = 50
+# Spare rows fetched beyond TOP_ARTISTS_STORED, so artists dropped for having no name do not leave the
+# stored ranking short of its size.
+ARTIST_CENTRALITY_SPARE_ROWS = 25
+
+
 @_record_lifecycle("artist_centrality", "❌ Artist centrality computation failed")
-async def compute_and_store_artist_centrality(client: httpx.AsyncClient, pool: Any, limit: int = 100) -> int | KeptPrevious:
-    """Compute artist centrality and store results, keeping the previous snapshot when there are none to store."""
-    results = await _fetch_from_api(client, ARTIST_CENTRALITY_PATH, {"limit": limit})
+async def compute_and_store_artist_centrality(client: httpx.AsyncClient, pool: Any, limit: int = TOP_ARTISTS_STORED) -> int | KeptPrevious:
+    """Compute artist centrality and store the top ``limit`` named artists, keeping the previous snapshot when there are none."""
+    results = await _fetch_from_api(client, ARTIST_CENTRALITY_PATH, {"limit": limit + ARTIST_CENTRALITY_SPARE_ROWS})
     if not results:
         return KeptPrevious("the producer returned no artist centrality rows")
 
     named = [row for row in results if row.get("artist_name")]
     if not named:
         return KeptPrevious(f"none of the producer's {len(results)} artist centrality rows has an artist name")
-    results = named
+    results = named[:limit]
 
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
@@ -700,7 +709,7 @@ def _label_longevity_ranks(results: list[dict[str, Any]]) -> list[int]:
 
 
 @_record_lifecycle("label_longevity", "❌ Label longevity computation failed")
-async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any, limit: int = 50) -> int | KeptPrevious:
+async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any, limit: int = LABEL_LONGEVITY_STORED) -> int | KeptPrevious:
     """Compute label longevity and store results, placeholders included and flagged.
 
     The stored rows are the top ``limit`` real labels plus the placeholders that rank among them, so

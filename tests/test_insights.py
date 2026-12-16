@@ -49,6 +49,16 @@ class TestTopArtistsEndpoint:
         assert response.status_code == 200
 
 
+class TestLimitNeverExceedsWhatIsStored:
+    @pytest.mark.parametrize(
+        ("path", "stored"),
+        [("/api/insights/top-artists", 100), ("/api/insights/label-longevity", 50)],
+    )
+    def test_limit_above_the_stored_row_count_is_refused(self, test_client: TestClient, path: str, stored: int) -> None:
+        assert test_client.get(f"{path}?limit={stored}").status_code == 200
+        assert test_client.get(f"{path}?limit={stored + 1}").status_code == 422
+
+
 class TestGenreTrendsEndpoint:
     def test_requires_genre_param(self, test_client: TestClient) -> None:
         response = test_client.get("/api/insights/genre-trends")

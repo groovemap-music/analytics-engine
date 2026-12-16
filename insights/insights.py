@@ -42,7 +42,14 @@ from pydantic import TypeAdapter
 
 from insights import __version__
 from insights.cache import InsightsCache
-from insights.computations import ACTIVITY_SUMMARY_DEFAULT_DAYS, endpoint_timeout, mark_interrupted_runs, run_all_computations
+from insights.computations import (
+    ACTIVITY_SUMMARY_DEFAULT_DAYS,
+    LABEL_LONGEVITY_STORED,
+    TOP_ARTISTS_STORED,
+    endpoint_timeout,
+    mark_interrupted_runs,
+    run_all_computations,
+)
 from insights.config import InsightsConfig
 from insights.models import (
     ActivitySummaryItem,
@@ -563,7 +570,7 @@ def _computed_at(stamps: Iterable[datetime]) -> str | None:
 
 @app.get("/api/insights/top-artists")
 async def top_artists(
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(TOP_ARTISTS_STORED, ge=1, le=TOP_ARTISTS_STORED),
 ) -> JSONResponse:
     """Return top artists by centrality (precomputed)."""
     if not _pool:
@@ -641,7 +648,7 @@ async def genre_trends(genre: str = Query(...)) -> JSONResponse:
 
 @app.get("/api/insights/label-longevity")
 async def label_longevity(
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(LABEL_LONGEVITY_STORED, ge=1, le=LABEL_LONGEVITY_STORED),
     include_placeholders: bool = Query(False),
 ) -> JSONResponse:
     """Return labels ranked by years of active operation (precomputed).
