@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, Collection, Mapping, Sequence  # noq
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import httpx
 import structlog
@@ -91,6 +91,37 @@ STARTUP_BANNER = r"""
 
 INSIGHTS_PORT = 8008
 INSIGHTS_HEALTH_PORT = 8009
+# The read API has no authentication, so a bare process listens on loopback only. The image sets
+# INSIGHTS_BIND_HOST=0.0.0.0, because inside a container its peers (catalog-api's insights proxy)
+# reach it over the container network; that network, not the process, is then the boundary.
+DEFAULT_BIND_HOST = "127.0.0.1"
+_TRUE_TOKENS = frozenset({"true", "1", "yes", "on"})
+
+
+def bind_host() -> str:
+    """Address the API listens on: ``INSIGHTS_BIND_HOST``, or loopback when it is unset or empty."""
+    return os.getenv("INSIGHTS_BIND_HOST", "").strip() or DEFAULT_BIND_HOST
+
+
+class ApiDocsUrls(TypedDict):
+    """FastAPI's keyword arguments for its docs routes; ``None`` turns a route off."""
+
+    docs_url: str | None
+    redoc_url: str | None
+    openapi_url: str | None
+
+
+def api_docs_urls(value: str | None) -> ApiDocsUrls:
+    """FastAPI's docs routes: served only when ``INSIGHTS_API_DOCS`` is an explicit true token.
+
+    Anything else, a typo included, leaves ``/docs``, ``/redoc`` and ``/openapi.json`` off, because
+    they map the unauthenticated read API for whoever reaches the port.
+    """
+    if (value or "").strip().lower() in _TRUE_TOKENS:
+        return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+
 # A run still marked "running" after this long is reported as "stale". The longest computation (release
 # rarity) runs a little over an hour, so six hours leaves room without letting a lost run pose as live.
 # A restart marks such runs "interrupted" at once; this covers an engine that has not restarted.
@@ -622,6 +653,7 @@ app = FastAPI(
     description="Precomputed analytics and music trends",
     default_response_class=JSONResponse,
     lifespan=lifespan,
+    **api_docs_urls(os.getenv("INSIGHTS_API_DOCS")),
 )
 
 
@@ -1140,10 +1172,10 @@ async def computation_status() -> JSONResponse:
     return JSONResponse(content={"statuses": statuses})
 
 
-def main() -> None:  # pragma: no cover
+def main() -> None:
     """Run the GrooveMap analytics engine."""
     print(STARTUP_BANNER)
-    uvicorn.run(app, host="0.0.0.0", port=INSIGHTS_PORT, log_level=os.getenv("LOG_LEVEL", "INFO").lower())  # noqa: S104  # nosec B104
+    uvicorn.run(app, host=bind_host(), port=INSIGHTS_PORT, log_level=os.getenv("LOG_LEVEL", "INFO").lower())
 
 
 if __name__ == "__main__":

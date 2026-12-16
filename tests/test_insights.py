@@ -39,6 +39,53 @@ class TestServiceIdentity:
         assert SOURCE_URL == "https://github.com/groovemap-music/analytics-engine"
 
 
+class TestReadApiExposure:
+    """The read API has no authentication: it listens on loopback and hides its docs unless told otherwise."""
+
+    def test_server_binds_loopback_when_no_bind_host_is_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import insights.insights as module
+
+        monkeypatch.delenv("INSIGHTS_BIND_HOST", raising=False)
+        with patch.object(module.uvicorn, "run") as run:
+            module.main()
+        assert run.call_args.kwargs["host"] == "127.0.0.1"
+        assert run.call_args.kwargs["port"] == 8008
+
+    def test_an_empty_bind_host_still_means_loopback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from insights.insights import bind_host
+
+        monkeypatch.setenv("INSIGHTS_BIND_HOST", "  ")
+        assert bind_host() == "127.0.0.1"
+
+    def test_server_binds_the_configured_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import insights.insights as module
+
+        monkeypatch.setenv("INSIGHTS_BIND_HOST", "0.0.0.0")  # noqa: S104 - the value under test
+        with patch.object(module.uvicorn, "run") as run:
+            module.main()
+        assert run.call_args.kwargs["host"] == "0.0.0.0"  # noqa: S104 - the value under test
+
+    @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+    def test_api_docs_are_not_served_by_default(self, test_client: TestClient, path: str) -> None:
+        assert test_client.get(path).status_code == 404
+
+    @pytest.mark.parametrize("value", [None, "", "false", "0", "ture"])
+    def test_api_docs_stay_off_unless_explicitly_enabled(self, value: str | None) -> None:
+        from insights.insights import api_docs_urls
+
+        assert api_docs_urls(value) == {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+    @pytest.mark.parametrize("value", ["true", "1", "YES", " on "])
+    def test_api_docs_can_be_enabled(self, value: str) -> None:
+        from fastapi import FastAPI
+
+        from insights.insights import api_docs_urls
+
+        client = TestClient(FastAPI(**api_docs_urls(value)))
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+
+
 class TestTopArtistsEndpoint:
     def test_returns_200(self, test_client: TestClient) -> None:
         response = test_client.get("/api/insights/top-artists")
