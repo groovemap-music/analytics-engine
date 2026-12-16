@@ -54,17 +54,22 @@ coverage: test
 # rarity replacement, including a dropped connection mid-run.
 # Neither needs pgvector, so the bare image is enough.
 # There is no PostgreSQL 19 GA image yet; this is the tier that stands in for it.
-# Also runs the data-completeness and interrupted-run suites, which need only the shared schema.
+# Also runs the data-completeness and interrupted-run suites, which need only the shared schema, and
+# the cache-cycle and consent suites: a scheduler cycle against a real Valkey (the dev stack's pinned
+# image, started beside PostgreSQL), and the activity summary's consent reads against the real
+# activity schema.
 # Not run here: test_embedding_pipeline_integration.py and test_similar_artists_job_role_integration.py, which need pgvector (artist_embeddings, halfvec).
 test-integration-pg18:
     POSTGRES_INTEGRATION_IMAGE={{pg18_image}} \
-        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py tests/integration/test_dev_stack_integration.py" \
+        VALKEY_INTEGRATION_IMAGE={{valkey_image}} \
+        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py tests/integration/test_dev_stack_integration.py tests/integration/test_cache_cycle_integration.py tests/integration/test_activity_consent_integration.py" \
         bash scripts/test-integration.sh -v
 
 # CI entry point: pull the pinned images (the script itself never pulls), then run the PG18 and pgvector tiers verbosely.
 test-integration-ci:
     docker pull {{pg18_image}}
     docker pull {{pgvector_pg18_image}}
+    docker pull {{valkey_image}}
     just test-integration-pg18
     just test-integration-pgvector
 
@@ -83,7 +88,7 @@ test-integration-pgvector:
 # `database-schema-postgres19-pgvector:local` tag, built by that repository's
 # `test-integration-pg19` recipe.
 test-integration-pg19:
-    POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local bash scripts/test-integration.sh
+    POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local VALKEY_INTEGRATION_IMAGE={{valkey_image}} bash scripts/test-integration.sh
 
 # PostgreSQL 18 with database-schema's own create_postgres_schema applied, Valkey, and a stub
 # catalog-api serving contracts/catalog-api/internal-insights/v1/ with synthetic data, all on
