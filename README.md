@@ -43,8 +43,8 @@ curl http://localhost:8009/health   # readiness probe
 curl http://localhost:8008/api/insights/status   # latest run of each computation
 ```
 
-- The readiness probe returns 200 when the service is healthy and 503 while PostgreSQL or the catalog client is unavailable.
-- The status endpoint returns 200 once the database pool is up and 503 (`Service not ready`) before that. Until the first cycle finishes, about 30 seconds after startup plus compute time, the computations show no completed run.
+- The readiness probe queries PostgreSQL on every request. It returns 200 when the service is healthy, and 503 while PostgreSQL does not answer, the `insights` schema is missing, or the catalog client is not set up; `database_error` in the body says which (`unavailable`, `timeout`, `schema_missing`), and the log has the detail.
+- The status endpoint returns 200 once the database pool is up and 503 (`Service not ready`) before that. Like every read endpoint, it also returns 503 (`Database unavailable`) while PostgreSQL is down or the `insights` schema is missing. Until the first cycle finishes, about 30 seconds after startup plus compute time, the computations show no completed run.
 
 The package has a second, one-shot entry point, `analytics-engine-embeddings`. The deployment layer runs it once per catalog dump to build FastRP artist embeddings and, optionally, similar-artist lists. It is not part of the service process. See [the embeddings guide](docs/embeddings.md) and [its configuration](docs/operations.md#the-embedding-pipeline-analytics-engine-embeddings).
 

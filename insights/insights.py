@@ -9,11 +9,12 @@ API endpoints.
 import asyncio
 import contextlib
 import os
+import threading
 from collections.abc import AsyncGenerator  # noqa: TC003  # Python 3.14 resolves lifespan annotations at runtime.
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import structlog
@@ -21,6 +22,7 @@ import uvicorn
 import valkey.asyncio as aiovalkey
 from common import (
     AsyncPostgreSQLPool,
+    DatabaseUnavailableError,
     HealthServer,
     describe_exception,
     instrument_fastapi_app,
@@ -31,8 +33,10 @@ from common import (
     shutdown_telemetry,
     start_event_loop_monitor,
 )
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
+from psycopg import InterfaceError, OperationalError
+from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, UndefinedTable
 
 from insights import __version__
 from insights.cache import InsightsCache
@@ -50,6 +54,10 @@ from insights.models import (
     ReleaseRarity,
 )
 from insights.style_atlas_read import read_style_atlas, read_style_cotags
+
+
+if TYPE_CHECKING:
+    import concurrent.futures
 
 
 logger = structlog.get_logger(__name__)
@@ -87,16 +95,154 @@ RETRY_BACKOFF_BASE_S = float(os.getenv("INSIGHTS_RETRY_BACKOFF_S", "60"))
 RETRY_BACKOFF_MAX_S = 900.0
 
 
-def get_health_data() -> dict[str, Any]:
-    """Return health data for the health server."""
+# Readiness: each probe checks out a pooled connection and runs one query, bounded so a vanished
+# server cannot hold the probe past the container healthcheck's own 5 s read timeout.
+DATABASE_PROBE_TIMEOUT_S = float(os.getenv("INSIGHTS_DATABASE_PROBE_TIMEOUT_S", "3"))
+# The insights tables the read endpoints query. database-schema creates them; until it has, every
+# read would fail, so the service is not ready. Checked once, then only liveness is probed.
+REQUIRED_TABLES: tuple[str, ...] = (
+    "activity_summary",
+    "artist_centrality",
+    "computation_log",
+    "data_completeness",
+    "genre_atlas_sectors",
+    "genre_trends",
+    "genre_year_counts",
+    "label_longevity",
+    "monthly_anniversaries",
+    "release_rarity",
+    "style_atlas_layout",
+    "style_cotags",
+    "style_landmark_masters",
+    "style_parents",
+    "style_year_counts",
+)
+_SCHEMA_PROBE_SQL = (
+    "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'insights' AND c.relname = ANY(%s)"
+)
+# ``database_error`` codes. The health payload carries only these: the exception text can name the
+# server, port and account, and /health on 8008 is reachable wherever the API port is. The log has the detail.
+_NOT_CONNECTED = "not_connected"
+_UNAVAILABLE = "unavailable"
+_TIMEOUT = "timeout"
+_SCHEMA_MISSING = "schema_missing"
+
+_loop: asyncio.AbstractEventLoop | None = None
+_schema_verified = False
+# The latest probe's code, or None when PostgreSQL answered with the schema present.
+_database_error: str | None = _NOT_CONNECTED
+_database_detail: str | None = None
+_probe_lock = threading.Lock()
+_probe_future: concurrent.futures.Future[str | None] | None = None
+
+# Errors meaning PostgreSQL cannot serve a read right now (down, unreachable, pool circuit open, or
+# the insights schema not created yet), as opposed to a bug in a query.
+DATABASE_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
+    OperationalError,
+    InterfaceError,
+    DatabaseUnavailableError,
+    UndefinedTable,
+    InvalidSchemaName,
+    InsufficientPrivilege,
+)
+
+
+async def _probe_database() -> str | None:
+    """Return None when PostgreSQL answers and the insights schema is present, else a ``database_error`` code.
+
+    The detail behind a code is logged when it changes, never returned.
+    """
+    global _schema_verified, _database_error, _database_detail
+    pool = _pool
+    if pool is None:
+        return _NOT_CONNECTED
+    error: str | None = None
+    detail: str | None = None
+    try:
+        async with asyncio.timeout(DATABASE_PROBE_TIMEOUT_S), pool.connection() as conn, conn.cursor() as cursor:
+            cursor = cast("Any", cursor)
+            if _schema_verified:
+                await cursor.execute("SELECT 1")
+                await cursor.fetchone()
+            else:
+                await cursor.execute(_SCHEMA_PROBE_SQL, (list(REQUIRED_TABLES),))
+                present = {row[0] for row in await cursor.fetchall()}
+                missing = [table for table in REQUIRED_TABLES if table not in present]
+                if missing:
+                    error = _SCHEMA_MISSING
+                    detail = "missing " + ", ".join(f"insights.{table}" for table in missing)
+                else:
+                    _schema_verified = True
+    except TimeoutError:
+        error = _TIMEOUT
+        detail = f"no answer within {DATABASE_PROBE_TIMEOUT_S:g}s"
+    except Exception as exc:
+        error = _UNAVAILABLE
+        detail = describe_exception(exc)
+    if (error, detail) != (_database_error, _database_detail):
+        if error is None:
+            logger.info("✅ PostgreSQL ready")
+        else:
+            logger.warning("⚠️ PostgreSQL not ready", database_error=error, detail=detail)
+    _database_error, _database_detail = error, detail
+    return error
+
+
+def _probe_database_from_thread() -> str | None:
+    """Run the database probe on the service's event loop and wait for it, from another thread.
+
+    The health listener runs in its own thread. A caller on the event loop itself cannot block
+    on it, so it gets the latest probe's result instead; so does a probe the loop does not run
+    in time, which is itself a reason not to be ready.
+    """
+    global _probe_future
+    loop = _loop
+    if loop is None or loop.is_closed():
+        return _database_error
+    with contextlib.suppress(RuntimeError):
+        if asyncio.get_running_loop() is loop:
+            return _database_error
+    with _probe_lock:
+        # Concurrent probes share one query rather than stacking up behind a slow server.
+        if _probe_future is None or _probe_future.done():
+            _probe_future = asyncio.run_coroutine_threadsafe(_probe_database(), loop)
+        future = _probe_future
+    try:
+        return future.result(timeout=DATABASE_PROBE_TIMEOUT_S + 1)
+    except TimeoutError:
+        logger.warning("⚠️ Event loop did not run the database probe in time", timeout_s=DATABASE_PROBE_TIMEOUT_S + 1)
+        return _TIMEOUT
+
+
+def _health_data(database_error: str | None) -> dict[str, Any]:
+    if not (_pool and _http_client):
+        status = "starting"
+    elif database_error:
+        status = "unhealthy"
+    else:
+        status = "healthy"
     return {
         "service": SERVICE_NAME,
-        "status": "healthy" if _pool and _http_client else "starting",
+        "status": status,
         "timestamp": datetime.now(UTC).isoformat(),
+        # None when PostgreSQL answered the latest probe and the insights schema is present, else
+        # not_connected, unavailable, timeout or schema_missing.
+        "database_error": database_error,
         # Set only by a cycle in which every computation succeeded.
         "last_computation": _last_computation.isoformat() if _last_computation else None,
         "failed_computations": list(_failed_computations),
     }
+
+
+def get_health_data() -> dict[str, Any]:
+    """Return health data for the health listener, probing PostgreSQL first.
+
+    ``healthy`` (HTTP 200 on the listener) means the pool and catalog client exist, PostgreSQL
+    answered a query just now, and the insights tables exist. Anything else is 503.
+    """
+    database_error = _probe_database_from_thread() if _pool else _NOT_CONNECTED
+    return _health_data(database_error)
 
 
 async def _scheduler_loop(
@@ -243,7 +389,7 @@ async def _shutdown_runtime(
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Manage service lifecycle — connect to databases and start scheduler."""
-    global _config, _pool, _http_client, _valkey, _cache, _scheduler_task
+    global _config, _pool, _http_client, _valkey, _cache, _scheduler_task, _loop, _schema_verified, _database_error, _database_detail
 
     setup_logging(SERVICE_NAME, log_file=Path(f"/logs/{SERVICE_NAME}.log"))
     setup_telemetry(SERVICE_NAME)
@@ -254,6 +400,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     logger.info("🚀 Analytics engine starting...")
 
     _config = InsightsConfig.from_env()
+    _loop = asyncio.get_running_loop()
+    _schema_verified = False
+    _database_error, _database_detail = _NOT_CONNECTED, None
 
     health_srv = HealthServer(INSIGHTS_HEALTH_PORT, get_health_data)
     health_srv.start_background()
@@ -295,10 +444,21 @@ app = FastAPI(
 )
 
 
+async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    """Answer a read that PostgreSQL cannot serve with a JSON 503 rather than a bare 500."""
+    logger.warning("⚠️ Read failed: PostgreSQL unavailable", path=request.url.path, error=describe_exception(exc))
+    return JSONResponse(content={"error": "Database unavailable"}, status_code=503)
+
+
+for _error in DATABASE_UNAVAILABLE_ERRORS:
+    app.add_exception_handler(_error, database_unavailable)
+
+
 @app.get("/health")
 async def health_check() -> JSONResponse:
-    """Service health check endpoint."""
-    return JSONResponse(content=get_health_data())
+    """Service health check endpoint (always HTTP 200; the readiness listener on 8009 maps status to 503)."""
+    database_error = await _probe_database() if _pool else _NOT_CONNECTED
+    return JSONResponse(content=_health_data(database_error))
 
 
 @app.get("/api/insights/top-artists")
