@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -701,7 +702,7 @@ class TestHungValkeyOverLoopback:
         threading.Thread(target=accept_forever, daemon=True).start()
 
         cursor = AsyncMock()
-        cursor.fetchall = AsyncMock(return_value=[(1, "a", "A", 3)])
+        cursor.fetchall = AsyncMock(return_value=[(1, "a", "A", 3, datetime(2026, 12, 14, tzinfo=UTC))])
         cursor_cm = MagicMock(__aenter__=AsyncMock(return_value=cursor), __aexit__=AsyncMock(return_value=False))
         conn_cm = MagicMock(
             __aenter__=AsyncMock(return_value=MagicMock(cursor=MagicMock(return_value=cursor_cm))),

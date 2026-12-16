@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,8 @@ if TYPE_CHECKING:
 
 
 URL = "/api/insights/style-atlas/cotags"
-HOUSE = [("Techno", 300, 1), ("Disco", 250, 2), ("Garage", 250, 3)]
+COMPUTED_AT = datetime(2026, 12, 14, 16, 47, 19, tzinfo=UTC)
+HOUSE = [("Techno", 300, 1, COMPUTED_AT), ("Disco", 250, 2, COMPUTED_AT), ("Garage", 250, 3, COMPUTED_AT)]
 
 
 def _seed(pool: MagicMock, rows: list[tuple[Any, ...]]) -> AsyncMock:
@@ -35,10 +37,12 @@ class TestPayload:
         response = test_client.get(URL, params={"style": "House"})
 
         assert response.status_code == 200
+        # The list stays bare (catalog-api's proxy forwards it as is), so each co-tag carries the
+        # time its rows were computed.
         assert response.json() == [
-            {"other": "Techno", "release_count": 300, "rank": 1},
-            {"other": "Disco", "release_count": 250, "rank": 2},
-            {"other": "Garage", "release_count": 250, "rank": 3},
+            {"other": "Techno", "release_count": 300, "rank": 1, "computed_at": "2026-12-14T16:47:19Z"},
+            {"other": "Disco", "release_count": 250, "rank": 2, "computed_at": "2026-12-14T16:47:19Z"},
+            {"other": "Garage", "release_count": 250, "rank": 3, "computed_at": "2026-12-14T16:47:19Z"},
         ]
 
     def test_the_query_is_bounded_to_the_style_asked_about_and_ordered_by_rank(self, test_client: TestClient, mock_pg_pool: MagicMock) -> None:

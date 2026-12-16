@@ -245,14 +245,16 @@ class TestTheEmptyResultRule:
         _cursor(pool).executemany.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_an_empty_result_is_logged_completed_with_no_rows(self) -> None:
+    async def test_an_empty_result_is_logged_kept_previous_not_completed(self) -> None:
         pool = _make_pool()
 
         with patch.object(computations, "_log_computation", new=AsyncMock()) as log:
             await compute_and_store_style_year_counts(_client({"style_years": [], "style_parents": [], "genre_years": []}), pool)
 
-        assert log.await_args.args[1:3] == ("style_year_counts", "completed")
+        # Not "completed": the status endpoint's last_computed must stay at the run that wrote the rows.
+        assert log.await_args.args[1:3] == ("style_year_counts", "kept_previous")
         assert log.await_args.args[4] == 0
+        assert log.await_args.kwargs["error_message"]
 
 
 class TestTheFailurePath:
