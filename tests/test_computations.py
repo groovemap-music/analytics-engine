@@ -32,6 +32,13 @@ COMPUTATION_NAMES = (
 )
 
 
+def test_the_published_computation_names_are_the_ones_run_all_computations_drives() -> None:
+    """``INSIGHTS_COMPUTATIONS``, the restart plan and the status endpoint all read this tuple."""
+    from insights import computations
+
+    assert computations.COMPUTATION_NAMES == COMPUTATION_NAMES
+
+
 def _make_failing_pool() -> AsyncMock:
     """Create a mock pool whose cursor.execute raises on the first call."""
     mock_cursor = AsyncMock()

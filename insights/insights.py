@@ -11,7 +11,7 @@ import contextlib
 import os
 import sys
 import threading
-from collections.abc import AsyncGenerator  # noqa: TC003  # Python 3.14 resolves lifespan annotations at runtime.
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence  # noqa: TC003  # Python 3.14 resolves lifespan annotations at runtime.
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +44,8 @@ from insights import __version__
 from insights.cache import InsightsCache
 from insights.computations import (
     ACTIVITY_SUMMARY_DEFAULT_DAYS,
+    COMPUTATION_NAMES,
+    KEPT_PREVIOUS,
     LABEL_LONGEVITY_STORED,
     TOP_ARTISTS_STORED,
     endpoint_timeout,
@@ -298,62 +300,168 @@ def get_health_data() -> dict[str, Any]:
     return _health_data(database_error)
 
 
+# Without a start time, the first cycle starts this long after startup (catalog-api may still be coming up).
+SCHEDULER_STARTUP_DELAY_S = 30.0
+# The computation_log statuses of a run that succeeded: the scheduler re-ran neither.
+_SUCCEEDED_STATUSES: tuple[str, ...] = ("completed", KEPT_PREVIOUS)
+_LAST_SUCCESS_SQL = (
+    "SELECT insight_type, MAX(started_at) FROM insights.computation_log WHERE status = ANY(%s) AND insight_type = ANY(%s) GROUP BY insight_type"
+)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def next_scheduled_start(now: datetime, start_minute: int, interval: timedelta) -> datetime:
+    """The first cycle start at or after ``now`` for a schedule anchored at ``start_minute`` past midnight UTC.
+
+    Starts fall at that time of day and every ``interval`` after it, counted from 1970-01-01, so
+    an interval that divides 24 hours (or is a whole number of days) starts at the same times
+    every day: 03:00 with 24 hours is 03:00 daily, with 6 hours 03:00, 09:00, 15:00 and 21:00.
+    """
+    anchor = _EPOCH + timedelta(minutes=start_minute)
+    periods = -((anchor - now) // interval)  # ceil((now - anchor) / interval) in exact integer arithmetic
+    return anchor + periods * interval
+
+
+def plan_restart(
+    now: datetime,
+    interval: timedelta,
+    enabled: Sequence[str],
+    last_success: Mapping[str, datetime],
+) -> tuple[tuple[str, ...], datetime | None]:
+    """Decide what a freshly started engine runs before its next full cycle.
+
+    Returns the computations to run now, those with no successful run started within the last
+    ``interval``, in run order; and when the next full cycle starts. That is one interval after the
+    earliest still-fresh run started, which is when the previous process's own next cycle was due,
+    or None when nothing is fresh and the cycle run now is a full one. A deploy or a crash restart
+    therefore re-runs only what is due, and keeps the cycle's time of day.
+    """
+    fresh = [started for name, started in last_success.items() if name in enabled and started > now - interval]
+    due = tuple(name for name in enabled if not (name in last_success and last_success[name] > now - interval))
+    if not fresh:
+        return due, None
+    return due, min(min(fresh) + interval, now + interval)
+
+
+async def _read_last_successes(pool: Any, names: Sequence[str]) -> dict[str, datetime]:
+    """When each of ``names`` last started a run that succeeded, from ``insights.computation_log``."""
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        cursor = cast("Any", cursor)
+        await cursor.execute(_LAST_SUCCESS_SQL, (list(_SUCCEEDED_STATUSES), list(names)))
+        rows = await cursor.fetchall()
+    return {row[0]: row[1] for row in rows if row[1] is not None}
+
+
+async def _sleep_until(when: datetime) -> None:
+    await asyncio.sleep(max(0.0, (when - _now()).total_seconds()))
+
+
+async def _run_cycle(
+    client: httpx.AsyncClient,
+    pool: Any,
+    names: Sequence[str],
+    retry_until: datetime,
+    milestone_years: list[int] | None,
+    cache: InsightsCache | None,
+) -> None:
+    """Run ``names``, re-running the ones that fail on a backoff until ``retry_until``.
+
+    Only the failed ones are re-run, and ``last_computation`` advances only once nothing has failed.
+    """
+    global _last_computation, _failed_computations
+    initial: frozenset[str] | None = None if set(names) == set(COMPUTATION_NAMES) else frozenset(names)  # None = run everything
+    pending: Collection[str] | None = initial
+    attempt = 0
+    while True:
+        errors: dict[str, str] = {}
+        try:
+            logger.info("🔄 Scheduler: starting insight computations...", attempt=attempt + 1, only=sorted(pending) if pending is not None else None)
+            # The cache generation advances inside, after each computation that changed rows,
+            # so a finished computation's results are served without waiting for the cycle.
+            await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache, only=pending, errors=errors)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("❌ Scheduler: computation cycle failed")
+            errors = dict.fromkeys(pending, "cycle failed") if pending is not None else {"*": "cycle failed"}
+
+        if not errors:
+            _failed_computations = []
+            _last_computation = _now()
+            logger.info("✅ Scheduler: computations complete")
+            return
+
+        pending = set(errors) if "*" not in errors else initial
+        _failed_computations = sorted(errors)
+        backoff = min(RETRY_BACKOFF_BASE_S * 2**attempt, RETRY_BACKOFF_MAX_S)
+        attempt += 1
+        remaining = (retry_until - _now()).total_seconds()
+        if remaining <= backoff:
+            logger.error("❌ Scheduler: computations still failing at the end of the interval", failed=_failed_computations)
+            return
+        logger.warning("⚠️ Scheduler: re-running failed computations after backoff", failed=_failed_computations, retry_in_s=backoff)
+        await asyncio.sleep(backoff)
+
+
 async def _scheduler_loop(
     client: httpx.AsyncClient,
     pool: Any,
     interval_hours: int = 24,
     milestone_years: list[int] | None = None,
     cache: InsightsCache | None = None,
+    *,
+    computations: Sequence[str] = COMPUTATION_NAMES,
+    start_minute: int | None = None,
 ) -> None:
-    """Run insight computations on a recurring schedule.
+    """Run the enabled insight computations on a recurring schedule.
+
+    With ``start_minute`` (``INSIGHTS_SCHEDULE_START``), cycles start only at that time of day UTC
+    and every interval after it (see :func:`next_scheduled_start`); a restart runs nothing before
+    the next start. Without it, the first cycle starts shortly after startup, but runs only the
+    computations with no successful run in the last interval, and the following cycles keep the
+    previous process's time of day (see :func:`plan_restart`).
 
     A computation that fails (catalog-api not up yet, a restart mid-cycle) is re-run on a short
-    backoff inside the interval instead of waiting a whole interval for the next cycle. Only the
-    failed ones are re-run, and ``last_computation`` advances only once a cycle has no failure.
+    backoff inside the interval instead of waiting a whole interval for the next cycle.
     """
-    global _last_computation, _failed_computations
-    interval_seconds = interval_hours * 3600
-    loop = asyncio.get_running_loop()
+    interval = timedelta(hours=interval_hours)
+    enabled = tuple(name for name in COMPUTATION_NAMES if name in set(computations))
 
-    await asyncio.sleep(30)
+    if start_minute is not None:
+        next_start = next_scheduled_start(_now(), start_minute, interval)
+    else:
+        await asyncio.sleep(SCHEDULER_STARTUP_DELAY_S)
+        now = _now()
+        try:
+            last_success = await _read_last_successes(pool, enabled)
+        except Exception as error:
+            # Not knowing what ran is no reason to run nothing: run everything, as a first start does.
+            logger.warning("⚠️ Scheduler: could not read the last successful runs; running every computation", error=describe_exception(error))
+            last_success = {}
+        due, resume_at = plan_restart(now, interval, enabled, last_success)
+        next_start = resume_at or now + interval
+        if len(due) < len(enabled):
+            logger.info(
+                "⏭️ Scheduler: skipping computations that succeeded within the interval",
+                skipped=[name for name in enabled if name not in due],
+                next_cycle_at=next_start.isoformat(),
+            )
+        if due:
+            await _run_cycle(client, pool, due, next_start, milestone_years, cache)
 
     while True:
-        cycle_start = loop.time()
-        pending: set[str] | None = None  # None = run everything
-        attempt = 0
-        while True:
-            errors: dict[str, str] = {}
-            try:
-                logger.info("🔄 Scheduler: starting insight computations...", attempt=attempt + 1, only=sorted(pending) if pending else None)
-                # The cache generation advances inside, after each computation that changed rows,
-                # so a finished computation's results are served without waiting for the cycle.
-                await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache, only=pending, errors=errors)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("❌ Scheduler: computation cycle failed")
-                errors = dict.fromkeys(pending, "cycle failed") if pending else {"*": "cycle failed"}
-
-            if not errors:
-                _failed_computations = []
-                _last_computation = datetime.now(UTC)
-                logger.info("✅ Scheduler: computations complete", next_run_hours=interval_hours)
-                break
-
-            pending = set(errors) if "*" not in errors else None
-            _failed_computations = sorted(errors)
-            backoff = min(RETRY_BACKOFF_BASE_S * 2**attempt, RETRY_BACKOFF_MAX_S)
-            attempt += 1
-            remaining = interval_seconds - (loop.time() - cycle_start)
-            if remaining <= backoff:
-                logger.error("❌ Scheduler: computations still failing at the end of the interval", failed=_failed_computations)
-                break
-            logger.warning("⚠️ Scheduler: re-running failed computations after backoff", failed=_failed_computations, retry_in_s=backoff)
-            await asyncio.sleep(backoff)
-
-        elapsed = loop.time() - cycle_start
-        sleep_time = max(0, interval_seconds - elapsed)
-        await asyncio.sleep(sleep_time)
+        logger.info("⏰ Scheduler: next cycle scheduled", at=next_start.isoformat())
+        await _sleep_until(next_start)
+        following = next_start + interval
+        await _run_cycle(client, pool, enabled, following, milestone_years, cache)
+        if start_minute is not None and following <= _now():
+            # The cycle outlasted the interval: wait for the next chosen start rather than start off-schedule.
+            following = next_scheduled_start(_now(), start_minute, interval)
+        next_start = following
 
 
 async def _initialize_pool(config: InsightsConfig) -> AsyncPostgreSQLPool:
@@ -488,9 +596,17 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
             interval_hours=_config.schedule_hours,
             milestone_years=list(_config.milestone_years),
             cache=_cache,
+            computations=_config.computations,
+            start_minute=_config.schedule_start_minute,
         )
     )
-    logger.info("🔄 Scheduler started", interval_hours=_config.schedule_hours)
+    start_minute = _config.schedule_start_minute
+    logger.info(
+        "🔄 Scheduler started",
+        interval_hours=_config.schedule_hours,
+        start_utc=f"{start_minute // 60:02d}:{start_minute % 60:02d}" if isinstance(start_minute, int) else None,
+        disabled=[name for name in COMPUTATION_NAMES if name not in _config.computations] or None,
+    )
 
     logger.info("✅ Analytics engine ready", port=INSIGHTS_PORT)
     yield
@@ -976,20 +1092,7 @@ async def computation_status() -> JSONResponse:
     if not _pool:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
-    insight_types = [
-        "artist_centrality",
-        "genre_trends",
-        "style_year_counts",
-        "style_atlas",
-        "style_landmarks",
-        "style_cotags",
-        "label_longevity",
-        "anniversaries",
-        "data_completeness",
-        "community_enrichment",
-        "release_rarity",
-        "activity_summary",
-    ]
+    insight_types = COMPUTATION_NAMES
     statuses: list[dict[str, Any]] = []
 
     stale_before = datetime.now(UTC) - timedelta(seconds=RUNNING_STALE_AFTER_S)

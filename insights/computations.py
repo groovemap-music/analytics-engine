@@ -1199,6 +1199,25 @@ def _may_have_changed_rows(name: str, rows: int | None) -> bool:
     return rows is None or rows > 0 or name in _REWRITES_WHEN_EMPTY
 
 
+# Every scheduled computation, in the order a cycle runs them. Each is also its
+# ``computation_log.insight_type``, the name ``INSIGHTS_COMPUTATIONS`` takes, and an
+# ``/api/insights/status`` entry.
+COMPUTATION_NAMES: Final[tuple[str, ...]] = (
+    "artist_centrality",
+    "genre_trends",
+    "style_year_counts",
+    "style_atlas",
+    "style_landmarks",
+    "style_cotags",
+    "label_longevity",
+    "anniversaries",
+    "data_completeness",
+    "community_enrichment",
+    "release_rarity",
+    "activity_summary",
+)
+
+
 async def run_all_computations(
     client: httpx.AsyncClient,
     pool: Any,
