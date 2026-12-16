@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -538,6 +539,42 @@ class TestComputeAndStoreAnniversaries:
         )
         # 2026-2006=20, which IS in custom_milestones
         assert rows == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("today", "expected_months"),
+        [
+            (datetime(2026, 12, 20, 3, tzinfo=UTC), [(2026, 12)]),
+            (datetime(2026, 12, 25, 3, tzinfo=UTC), [(2026, 12), (2027, 1)]),
+            (datetime(2026, 6, 30, 3, tzinfo=UTC), [(2026, 6), (2026, 7)]),
+        ],
+    )
+    async def test_last_days_of_month_also_compute_next_month(self, today: datetime, expected_months: list[tuple[int, int]]) -> None:
+        from insights import computations
+
+        with (
+            patch.object(computations, "datetime") as mock_datetime,
+            patch("insights.computations._fetch_from_api", return_value=[]) as mock_fetch,
+        ):
+            mock_datetime.now.return_value = today
+            await computations.compute_and_store_anniversaries(AsyncMock(), _make_mock_pool())
+
+        assert [(c.args[2]["year"], c.args[2]["month"]) for c in mock_fetch.call_args_list] == expected_months
+
+    @pytest.mark.asyncio
+    async def test_next_month_failure_does_not_fail_current_month(self) -> None:
+        from insights import computations
+
+        today = datetime(2026, 12, 28, tzinfo=UTC)
+        rows = [{"master_id": "m1", "title": "T", "artist_name": "A", "release_year": 2001}]
+        with (
+            patch.object(computations, "datetime") as mock_datetime,
+            patch("insights.computations._fetch_from_api", side_effect=[rows, RuntimeError("boom")]),
+        ):
+            mock_datetime.now.return_value = today
+            result = await computations.compute_and_store_anniversaries(AsyncMock(), _make_mock_pool())
+
+        assert result == 1
 
     @pytest.mark.asyncio
     async def test_custom_milestone_years_filters_results(self) -> None:
