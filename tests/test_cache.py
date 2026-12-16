@@ -1,8 +1,9 @@
 """Tests for insights cache module."""
 
 import asyncio
+import contextlib
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fakeredis import FakeAsyncValkey
@@ -611,3 +612,123 @@ class TestStartupGeneration:
             await module._shutdown_runtime(None, valkey_client, None, None, MagicMock(), cache)
 
         assert order == ["cache", "valkey"]
+
+
+class TestHungValkeyCooldown:
+    """A hung Valkey must cost one timeout, not one per cache call on every request."""
+
+    @staticmethod
+    def _hung() -> AsyncMock:
+        valkey = AsyncMock()
+        valkey.get = AsyncMock(side_effect=TimeoutError("hung"))
+        valkey.set = AsyncMock(side_effect=TimeoutError("hung"))
+        return valkey
+
+    @pytest.mark.asyncio
+    async def test_failed_call_skips_valkey_during_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=60)
+
+        assert await cache.generation() is None
+        calls = valkey.get.await_count
+        for _ in range(5):
+            assert await cache.generation() is None
+            assert await cache.get("insights:x", 0) is None
+            await cache.set("insights:x", {"a": 1}, 0)
+
+        assert valkey.get.await_count == calls
+        valkey.set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cache_is_retried_after_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=0.05)
+        assert await cache.generation() is None
+        await asyncio.sleep(0.1)
+        valkey.get = AsyncMock(return_value="4")
+
+        assert await cache.generation() == 4
+
+    @pytest.mark.asyncio
+    async def test_get_failure_starts_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=60)
+
+        assert await cache.get("insights:x", 0) is None
+        assert await cache.get("insights:x", 0) is None
+
+        assert valkey.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_valkey_client_gets_sub_second_socket_timeouts() -> None:
+    from insights import insights as module
+
+    client = AsyncMock()
+    with patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=client) as from_url:
+        await module._initialize_cache(MagicMock(valkey_url="valkey://x:6379/0", schedule_hours=24, valkey_legacy_keys=""))
+
+    kwargs = from_url.await_args.kwargs
+    assert 0 < kwargs["socket_timeout"] < 1
+    assert 0 < kwargs["socket_connect_timeout"] < 1
+
+
+class TestHungValkeyOverLoopback:
+    """A real client against a loopback listener that accepts and never answers (a paused Valkey)."""
+
+    @pytest.mark.asyncio
+    async def test_read_endpoint_stays_fast_while_valkey_hangs(self) -> None:
+        import socket
+        import threading
+        import time
+        from unittest.mock import MagicMock
+
+        import valkey.asyncio as aiovalkey
+        from fastapi.testclient import TestClient
+
+        import insights.insights as module
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        accepted: list[Any] = []
+
+        def accept_forever() -> None:
+            with contextlib.suppress(OSError):
+                while True:
+                    accepted.append(listener.accept())
+
+        threading.Thread(target=accept_forever, daemon=True).start()
+
+        cursor = AsyncMock()
+        cursor.fetchall = AsyncMock(return_value=[(1, "a", "A", 3)])
+        cursor_cm = MagicMock(__aenter__=AsyncMock(return_value=cursor), __aexit__=AsyncMock(return_value=False))
+        conn_cm = MagicMock(
+            __aenter__=AsyncMock(return_value=MagicMock(cursor=MagicMock(return_value=cursor_cm))),
+            __aexit__=AsyncMock(return_value=False),
+        )
+        pool = MagicMock(connection=MagicMock(return_value=conn_cm))
+
+        client = aiovalkey.from_url(
+            f"valkey://127.0.0.1:{listener.getsockname()[1]}/0",
+            decode_responses=True,
+            socket_timeout=module.VALKEY_SOCKET_TIMEOUT_S,
+            socket_connect_timeout=module.VALKEY_SOCKET_TIMEOUT_S,
+        )
+        saved = (module._pool, module._cache, module._http_client)
+        module._pool, module._cache, module._http_client = pool, InsightsCache(client, ttl_seconds=60), AsyncMock()
+        try:
+            test_client = TestClient(module.app)
+            timings = []
+            for _ in range(3):
+                started = time.monotonic()
+                response = test_client.get("/api/insights/top-artists")
+                timings.append(time.monotonic() - started)
+                assert response.status_code == 200
+                assert response.json()["count"] == 1
+        finally:
+            module._pool, module._cache, module._http_client = saved
+            listener.close()
+
+        assert timings[0] < 2.0  # the first read pays one short timeout (was ~5s per read)
+        assert max(timings[1:]) < 0.25  # reads inside the cooldown do not touch Valkey
