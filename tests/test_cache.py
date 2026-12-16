@@ -2,7 +2,7 @@
 
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fakeredis import FakeAsyncValkey
@@ -611,3 +611,62 @@ class TestStartupGeneration:
             await module._shutdown_runtime(None, valkey_client, None, None, MagicMock(), cache)
 
         assert order == ["cache", "valkey"]
+
+
+class TestHungValkeyCooldown:
+    """A hung Valkey must cost one timeout, not one per cache call on every request."""
+
+    @staticmethod
+    def _hung() -> AsyncMock:
+        valkey = AsyncMock()
+        valkey.get = AsyncMock(side_effect=TimeoutError("hung"))
+        valkey.set = AsyncMock(side_effect=TimeoutError("hung"))
+        return valkey
+
+    @pytest.mark.asyncio
+    async def test_failed_call_skips_valkey_during_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=60)
+
+        assert await cache.generation() is None
+        calls = valkey.get.await_count
+        for _ in range(5):
+            assert await cache.generation() is None
+            assert await cache.get("insights:x", 0) is None
+            await cache.set("insights:x", {"a": 1}, 0)
+
+        assert valkey.get.await_count == calls
+        valkey.set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cache_is_retried_after_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=0.05)
+        assert await cache.generation() is None
+        await asyncio.sleep(0.1)
+        valkey.get = AsyncMock(return_value="4")
+
+        assert await cache.generation() == 4
+
+    @pytest.mark.asyncio
+    async def test_get_failure_starts_cooldown(self) -> None:
+        valkey = self._hung()
+        cache = InsightsCache(valkey, ttl_seconds=3600, failure_cooldown_s=60)
+
+        assert await cache.get("insights:x", 0) is None
+        assert await cache.get("insights:x", 0) is None
+
+        assert valkey.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_valkey_client_gets_sub_second_socket_timeouts() -> None:
+    from insights import insights as module
+
+    client = AsyncMock()
+    with patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=client) as from_url:
+        await module._initialize_cache(MagicMock(valkey_url="valkey://x:6379/0", schedule_hours=24, valkey_legacy_keys=""))
+
+    kwargs = from_url.await_args.kwargs
+    assert 0 < kwargs["socket_timeout"] < 1
+    assert 0 < kwargs["socket_connect_timeout"] < 1

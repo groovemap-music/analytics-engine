@@ -87,6 +87,9 @@ _pool: AsyncPostgreSQLPool | None = None
 _http_client: httpx.AsyncClient | None = None
 _valkey: aiovalkey.Valkey | None = None
 _cache: InsightsCache | None = None
+
+# A cache call must never cost a request noticeable time: a hung Valkey fails fast to PostgreSQL.
+VALKEY_SOCKET_TIMEOUT_S = 0.25
 _scheduler_task: asyncio.Task[None] | None = None
 _last_computation: datetime | None = None
 _failed_computations: list[str] = []
@@ -340,7 +343,12 @@ async def _initialize_cache(config: InsightsConfig) -> tuple[aiovalkey.Valkey | 
     """Connect Valkey, closing a partially connected client on degradation."""
     valkey_client: aiovalkey.Valkey | None = None
     try:
-        valkey_client = await aiovalkey.from_url(config.valkey_url, decode_responses=True)
+        valkey_client = await aiovalkey.from_url(
+            config.valkey_url,
+            decode_responses=True,
+            socket_timeout=VALKEY_SOCKET_TIMEOUT_S,
+            socket_connect_timeout=VALKEY_SOCKET_TIMEOUT_S,
+        )
         await valkey_client.ping()
         cache = InsightsCache(valkey_client, ttl_seconds=config.schedule_hours * 3600)
         logger.info("✅ Valkey cache initialized", ttl_hours=config.schedule_hours)
