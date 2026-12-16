@@ -442,6 +442,26 @@ class TestReleaseRarityCacheIntegration:
         mock_cache.get.assert_called_once_with("insights:release-rarity:10", TEST_CACHE_GENERATION)
         mock_cache.set.assert_called_once()
 
+    def test_rarest_list_breaks_score_ties_by_release_id(
+        self,
+        mock_http_client: AsyncMock,
+        mock_pg_pool: AsyncMock,
+        mock_cache: AsyncMock,
+    ) -> None:
+        """Equal rounded scores must come back in a fixed order, so the top-N list is stable across cycles."""
+        import insights.insights as _module
+
+        _module._http_client = mock_http_client
+        _module._pool = mock_pg_pool
+        _module._cache = mock_cache
+        mock_cache.get.return_value = None
+
+        mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
+        TestClient(_module.app).get("/api/insights/release-rarity?limit=2")
+
+        sql = mock_cursor.execute.call_args[0][0]
+        assert "ORDER BY rarity_score DESC, release_id ASC" in sql
+
     def test_grooved_release_carries_pressing_scarcity_and_family_signals(
         self,
         mock_http_client: AsyncMock,
