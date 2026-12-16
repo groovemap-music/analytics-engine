@@ -135,12 +135,13 @@ class TestCache:
         assert response.json() == []
         mock_pg_pool.connection.assert_not_called()
 
-    def test_an_unknown_style_is_cached_too(self, test_client_with_cache: TestClient, mock_cache: AsyncMock, mock_pg_pool: MagicMock) -> None:
+    def test_an_unknown_style_is_not_cached(self, test_client_with_cache: TestClient, mock_cache: AsyncMock, mock_pg_pool: MagicMock) -> None:
         _seed(mock_pg_pool, [])
 
         test_client_with_cache.get(URL, params={"style": "No Such Style"})
 
-        assert mock_cache.set.call_args.args[1] == []
+        # Free text from the caller: an empty answer must not mint a key in the shared Valkey.
+        mock_cache.set.assert_not_called()
 
     def test_a_recompute_retires_the_cached_list(self, test_client: TestClient, mock_pg_pool: MagicMock) -> None:
         """A real InsightsCache over a fake Valkey: the list round-trips, and a new generation makes the next read miss."""
