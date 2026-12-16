@@ -9,6 +9,7 @@ API endpoints.
 import asyncio
 import contextlib
 import os
+import sys
 import threading
 from collections.abc import AsyncGenerator  # noqa: TC003  # Python 3.14 resolves lifespan annotations at runtime.
 from contextlib import asynccontextmanager
@@ -58,6 +59,8 @@ from insights.style_atlas_read import read_style_atlas, read_style_cotags
 
 if TYPE_CHECKING:
     import concurrent.futures
+
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
 logger = structlog.get_logger(__name__)
@@ -151,6 +154,46 @@ DATABASE_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+class StartupError(RuntimeError):
+    """A condition that stops the service from starting. Its message is the whole explanation."""
+
+
+async def _missing_tables(cursor: Any) -> list[str]:
+    """Return the ``REQUIRED_TABLES`` that do not exist in the ``insights`` schema, in declared order."""
+    await cursor.execute(_SCHEMA_PROBE_SQL, (list(REQUIRED_TABLES),))
+    present = {row[0] for row in await cursor.fetchall()}
+    return [table for table in REQUIRED_TABLES if table not in present]
+
+
+def _schema_missing_message(database: str, missing: list[str]) -> str:
+    """The one line that tells an operator the database has no (or an incomplete) insights schema, and what to do."""
+    if len(missing) == len(REQUIRED_TABLES):
+        problem = "has no insights schema"
+    else:
+        problem = "has an incomplete insights schema (missing " + ", ".join(f"insights.{table}" for table in missing) + ")"
+    return (
+        f"PostgreSQL database {database!r} {problem}: apply database-schema's create_postgres_schema to it "
+        "(locally, `just dev-up` does), then start the engine again"
+    )
+
+
+async def _require_insights_schema(pool: AsyncPostgreSQLPool, database: str) -> None:
+    """Refuse to start against a PostgreSQL that answers but lacks the insights tables.
+
+    Without them every computation and every read fails, so serving would only hide the cause.
+    A database that does not answer yet is not refused: that can be transient, the readiness
+    probe reports it, and the probe also reports a schema that goes missing later.
+    """
+    try:
+        async with asyncio.timeout(DATABASE_PROBE_TIMEOUT_S), pool.connection() as conn, conn.cursor() as cursor:
+            missing = await _missing_tables(cursor)
+    except Exception as error:
+        logger.warning("⚠️ Could not check the insights schema at startup; readiness will report it", error=describe_exception(error))
+        return
+    if missing:
+        raise StartupError(_schema_missing_message(database, missing))
+
+
 async def _probe_database() -> str | None:
     """Return None when PostgreSQL answers and the insights schema is present, else a ``database_error`` code.
 
@@ -169,9 +212,7 @@ async def _probe_database() -> str | None:
                 await cursor.execute("SELECT 1")
                 await cursor.fetchone()
             else:
-                await cursor.execute(_SCHEMA_PROBE_SQL, (list(REQUIRED_TABLES),))
-                present = {row[0] for row in await cursor.fetchall()}
-                missing = [table for table in REQUIRED_TABLES if table not in present]
+                missing = await _missing_tables(cursor)
                 if missing:
                     error = _SCHEMA_MISSING
                     detail = "missing " + ", ".join(f"insights.{table}" for table in missing)
@@ -418,6 +459,13 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
 
     _pool = await _initialize_pool(_config)
     try:
+        await _require_insights_schema(_pool, _config.postgres_database)
+    except StartupError as error:
+        logger.critical(f"❌ Analytics engine cannot start: {error}")
+        pool, _pool = _pool, None
+        await _shutdown_runtime(None, None, None, pool, health_srv)
+        raise
+    try:
         await mark_interrupted_runs(_pool)
     except Exception as error:
         logger.warning("⚠️ Could not close runs left over from a previous process", error=describe_exception(error))
@@ -460,6 +508,35 @@ async def database_unavailable(request: Request, exc: Exception) -> JSONResponse
 
 for _error in DATABASE_UNAVAILABLE_ERRORS:
     app.add_exception_handler(_error, database_unavailable)
+
+
+class ExplainedStartupFailureMiddleware:
+    """Pure ASGI middleware: a :class:`StartupError` reaches the server without its traceback.
+
+    Starlette hands a failed lifespan startup to the server as the formatted traceback, and
+    uvicorn logs it whole. For a ``StartupError`` the lifespan has already logged the one line an
+    operator needs, so the server gets no text: it logs only "Application startup failed.
+    Exiting." and exits with status 3. Any other startup failure keeps its traceback.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_explained(message: Message) -> None:
+            # Starlette sends this from inside its ``except`` block, so the failure is the one being handled.
+            if message["type"] == "lifespan.startup.failed" and isinstance(sys.exception(), StartupError):
+                message = {**message, "message": ""}
+            await send(message)
+
+        await self.app(scope, receive, send_explained)
+
+
+app.add_middleware(ExplainedStartupFailureMiddleware)
 
 
 @app.get("/health")
