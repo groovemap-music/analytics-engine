@@ -50,6 +50,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+import psycopg
 import pytest
 import pytest_asyncio
 from common import AsyncPostgreSQLPool, parse_postgres_host_port
@@ -134,6 +135,38 @@ async def _open_pool(*, username: str, password: str) -> AsyncPostgreSQLPool:
     )
     await pool.initialize()
     return pool
+
+
+async def fresh_database(name: str) -> AsyncPostgreSQLPool:
+    """Create database ``name`` empty in the integration container (dropping a leftover); return a pool on it.
+
+    For a suite that must not share the seeded session database: its tables start empty, and
+    nothing it writes reaches another suite.
+    """
+    host, port = parse_postgres_host_port(_required_env("POSTGRES_HOST"))
+    params: dict[str, object] = {
+        "host": host,
+        "port": port,
+        "user": _required_env("POSTGRES_USERNAME"),
+        "password": _required_env("POSTGRES_PASSWORD"),
+    }
+    async with await psycopg.AsyncConnection.connect(**params, dbname=_required_env("POSTGRES_DATABASE"), autocommit=True) as conn:
+        await conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        await conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    pool = AsyncPostgreSQLPool(
+        connection_params={**params, "dbname": name}, min_connections=1, max_connections=2, max_retries=1, health_check_interval=3600
+    )
+    await pool.initialize()
+    return pool
+
+
+@pytest.fixture
+def valkey_url() -> str:
+    """The disposable Valkey `scripts/test-integration.sh` starts when VALKEY_INTEGRATION_IMAGE is set."""
+    value = os.environ.get("VALKEY_INTEGRATION_URL")
+    if not value:
+        pytest.fail("VALKEY_INTEGRATION_URL must be supplied: run through `just test-integration-pg18`, which starts the pinned Valkey")
+    return value
 
 
 async def _apply_schema_and_seed(pool: AsyncPostgreSQLPool) -> None:

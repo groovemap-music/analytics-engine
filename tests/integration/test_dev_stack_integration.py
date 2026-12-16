@@ -9,27 +9,26 @@ serves must fill with every insight the status endpoint reports.
 from __future__ import annotations
 
 import json
-import os
 import threading
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import httpx
-import psycopg
 import pytest
 import pytest_asyncio
-from common import AsyncPostgreSQLPool, parse_postgres_host_port
 from groovemap_schema.postgres import create_postgres_schema
-from psycopg import sql
 
 import insights.insights as engine
 from insights.computations import run_all_computations
 from scripts import stub_catalog
+from tests.integration.conftest import fresh_database
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from http.server import ThreadingHTTPServer
+
+    from common import AsyncPostgreSQLPool
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session"), pytest.mark.timeout(180)]
 
@@ -50,24 +49,9 @@ COMPUTATIONS = {
 }
 
 
-def _params(database: str) -> dict[str, object]:
-    host, port = parse_postgres_host_port(os.environ["POSTGRES_HOST"])
-    return {"host": host, "port": port, "dbname": database, "user": os.environ["POSTGRES_USERNAME"], "password": os.environ["POSTGRES_PASSWORD"]}
-
-
-async def _fresh_database(name: str) -> AsyncPostgreSQLPool:
-    """Create ``name`` empty (dropping a leftover) and return a pool on it."""
-    async with await psycopg.AsyncConnection.connect(**_params(os.environ["POSTGRES_DATABASE"]), autocommit=True) as conn:
-        await conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
-        await conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    pool = AsyncPostgreSQLPool(connection_params=_params(name), min_connections=1, max_connections=2, max_retries=1, health_check_interval=3600)
-    await pool.initialize()
-    return pool
-
-
 @pytest_asyncio.fixture(loop_scope="session")
 async def blank_pool() -> AsyncIterator[AsyncPostgreSQLPool]:
-    pool = await _fresh_database("dev_stack_blank")
+    pool = await fresh_database("dev_stack_blank")
     try:
         yield pool
     finally:
@@ -76,7 +60,7 @@ async def blank_pool() -> AsyncIterator[AsyncPostgreSQLPool]:
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def dev_pool() -> AsyncIterator[AsyncPostgreSQLPool]:
-    pool = await _fresh_database("dev_stack")
+    pool = await fresh_database("dev_stack")
     try:
         assert await create_postgres_schema(pool) == 0
         yield pool
