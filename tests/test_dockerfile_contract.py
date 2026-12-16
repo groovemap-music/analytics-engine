@@ -149,6 +149,18 @@ def test_image_does_not_persist_credential_placeholders() -> None:
             assert not [key for key in keys if SENSITIVE_ENV.search(key)]
 
 
+def test_image_binds_the_api_for_its_container_network_peers() -> None:
+    # The process defaults to loopback; catalog-api reaches insights:8008 over the compose network,
+    # so the image (and only the image) widens the bind. Without this, the deployed proxy breaks.
+    env_keys = {
+        key: value
+        for instruction in _instructions()
+        if instruction.startswith("ENV ")
+        for key, _, value in (assignment.partition("=") for assignment in shlex.split(instruction.removeprefix("ENV ")))
+    }
+    assert env_keys.get("INSIGHTS_BIND_HOST") == "0.0.0.0"  # noqa: S104 - the image's documented bind
+
+
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == context ]]; then
