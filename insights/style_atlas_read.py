@@ -51,7 +51,7 @@ _MASTERS_SQL: Final = """
     ORDER BY style, rank
 """
 _COTAGS_SQL: Final = """
-    SELECT other, release_count, rank
+    SELECT other, release_count, rank, computed_at
     FROM insights.style_cotags
     WHERE style = %s
     ORDER BY rank
@@ -83,7 +83,10 @@ def empty_style_atlas() -> StyleAtlasResponse:
 async def read_style_cotags(cursor: Any, style: str) -> list[StyleCotag]:
     """The styles that share the most releases with ``style``, by rank; empty for an unknown style."""
     await cursor.execute(_COTAGS_SQL, (style,))
-    return [StyleCotag(other=other, release_count=release_count, rank=rank) for other, release_count, rank in await cursor.fetchall()]
+    return [
+        StyleCotag(other=other, release_count=release_count, rank=rank, computed_at=computed_at)
+        for other, release_count, rank, computed_at in await cursor.fetchall()
+    ]
 
 
 async def read_style_atlas(cursor: Any) -> StyleAtlasResponse:

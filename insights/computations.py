@@ -215,26 +215,49 @@ async def mark_interrupted_runs(pool: Any) -> int:
     return count
 
 
-def _record_lifecycle(
-    insight_type: str,
-    failure_message: str,
-) -> Callable[
-    [Callable[Concatenate[httpx.AsyncClient, Any, P], Coroutine[Any, Any, int]]],
-    Callable[Concatenate[httpx.AsyncClient, Any, P], Coroutine[Any, Any, int]],
-]:
-    """Keep persistence and error reporting consistent across computations."""
+# The computation_log status of a run that wrote nothing and left the previous snapshot in place.
+# It is not "completed": /api/insights/status takes last_computed from the last completed run, and
+# that must stay the run that wrote the rows still being served.
+KEPT_PREVIOUS: Final = "kept_previous"
 
-    def decorate(
-        operation: Callable[Concatenate[httpx.AsyncClient, Any, P], Coroutine[Any, Any, int]],
-    ) -> Callable[Concatenate[httpx.AsyncClient, Any, P], Coroutine[Any, Any, int]]:
+
+@dataclass(frozen=True)
+class KeptPrevious:
+    """What a computation returns instead of a row count when it keeps the previous snapshot.
+
+    The producer answered, but with nothing this computation can write (no items, or a result
+    missing a part it needs), so the stored rows from the last successful run stay as they are.
+    ``reason`` says why; it is logged at warning and kept in the run's ``error_message``.
+    """
+
+    reason: str
+
+
+type _Operation[**Q] = Callable[Concatenate[httpx.AsyncClient, Any, Q], Coroutine[Any, Any, int | KeptPrevious]]
+type _Recorded[**Q] = Callable[Concatenate[httpx.AsyncClient, Any, Q], Coroutine[Any, Any, int]]
+
+
+def _record_lifecycle(insight_type: str, failure_message: str) -> Callable[[_Operation[P]], _Recorded[P]]:
+    """Keep persistence and error reporting consistent across computations.
+
+    The wrapped computation returns the rows it wrote, which the run records as ``completed``, or a
+    :class:`KeptPrevious`, which it records as ``kept_previous`` with 0 rows and logs at warning.
+    Either way the caller gets a row count: 0 for a kept snapshot.
+    """
+
+    def decorate(operation: _Operation[P]) -> _Recorded[P]:
         @wraps(operation)
         async def wrapped(client: httpx.AsyncClient, pool: Any, *args: P.args, **kwargs: P.kwargs) -> int:
             started_at = datetime.now(UTC)
             run_id = await _start_computation(pool, insight_type, started_at)
             try:
-                rows_affected = await operation(client, pool, *args, **kwargs)
-                await _log_computation(pool, insight_type, "completed", started_at, rows_affected, run_id=run_id)
-                return rows_affected
+                outcome = await operation(client, pool, *args, **kwargs)
+                if isinstance(outcome, KeptPrevious):
+                    logger.warning("⚠️ Nothing to store — keeping the previous snapshot", insight_type=insight_type, reason=outcome.reason)
+                    await _log_computation(pool, insight_type, KEPT_PREVIOUS, started_at, 0, error_message=outcome.reason, run_id=run_id)
+                    return 0
+                await _log_computation(pool, insight_type, "completed", started_at, outcome, run_id=run_id)
+                return outcome
             except Exception as error:
                 description = describe_exception(error)
                 logger.error(failure_message, error=description)
@@ -291,17 +314,16 @@ async def _fetch_from_api(
 
 
 @_record_lifecycle("artist_centrality", "❌ Artist centrality computation failed")
-async def compute_and_store_artist_centrality(client: httpx.AsyncClient, pool: Any, limit: int = 100) -> int:
-    """Compute artist centrality and store results."""
+async def compute_and_store_artist_centrality(client: httpx.AsyncClient, pool: Any, limit: int = 100) -> int | KeptPrevious:
+    """Compute artist centrality and store results, keeping the previous snapshot when there are none to store."""
     results = await _fetch_from_api(client, ARTIST_CENTRALITY_PATH, {"limit": limit})
     if not results:
-        logger.info("📊 No artist centrality results to store")
-        return 0
+        return KeptPrevious("the producer returned no artist centrality rows")
 
-    results = [row for row in results if row.get("artist_name")]
-    if not results:
-        logger.info("📊 No artist centrality results with valid names")
-        return 0
+    named = [row for row in results if row.get("artist_name")]
+    if not named:
+        return KeptPrevious(f"none of the producer's {len(results)} artist centrality rows has an artist name")
+    results = named
 
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
@@ -321,11 +343,11 @@ async def compute_and_store_artist_centrality(client: httpx.AsyncClient, pool: A
 
 
 @_record_lifecycle("genre_trends", "❌ Genre trends computation failed")
-async def compute_and_store_genre_trends(client: httpx.AsyncClient, pool: Any) -> int:
-    """Compute genre trends and store results."""
+async def compute_and_store_genre_trends(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
+    """Compute genre trends and store results, keeping the previous snapshot when there are none."""
     results = await _fetch_from_api(client, GENRE_TRENDS_PATH)
     if not results:
-        return 0
+        return KeptPrevious("the producer returned no genre trend rows")
 
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
@@ -367,7 +389,7 @@ def _style_parent_rows(shares: Iterable[dict[str, Any]]) -> list[tuple[str, str,
 
 
 @_record_lifecycle("style_year_counts", "❌ Style year counts computation failed")
-async def compute_and_store_style_year_counts(client: httpx.AsyncClient, pool: Any) -> int:
+async def compute_and_store_style_year_counts(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
     """Compute per-style and per-genre release counts by year and each style's parent genres, and store them.
 
     One producer read feeds ``insights.style_year_counts``, ``insights.style_parents`` and
@@ -388,14 +410,10 @@ async def compute_and_store_style_year_counts(client: httpx.AsyncClient, pool: A
     style_parents: list[dict[str, Any]] = data.get("style_parents", [])
     genre_years: list[dict[str, Any]] = data.get("genre_years", [])
     if not style_years or not style_parents or not genre_years:
-        if style_years or style_parents or genre_years:
-            logger.warning(
-                "⚠️ Style year counts result is missing a part — keeping the previous snapshot",
-                style_years=len(style_years),
-                style_parents=len(style_parents),
-                genre_years=len(genre_years),
-            )
-        return 0
+        return KeptPrevious(
+            "the producer's style year counts are missing a part "
+            f"(style_years={len(style_years)}, style_parents={len(style_parents)}, genre_years={len(genre_years)})"
+        )
 
     year_rows = [(row["style"], row["year"], row["release_count"], row["master_count"]) for row in style_years]
     parent_rows = _style_parent_rows(style_parents)
@@ -454,7 +472,7 @@ def atlas_month(now: datetime | None = None) -> date:
 
 
 @_record_lifecycle("style_atlas", "❌ Style atlas computation failed")
-async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, now: datetime | None = None) -> int:
+async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, now: datetime | None = None) -> int | KeptPrevious:
     """Lay out the month's Genre Atlas and store its sectors and nodes, once per month.
 
     A month that already has ``insights.genre_atlas_sectors`` rows is a no-op, before any
@@ -490,10 +508,10 @@ async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, no
     style_years: list[dict[str, Any]] = data.get("style_years", [])
     style_shares: list[dict[str, Any]] = data.get("style_parents", [])
     if not style_years or not style_shares:
-        logger.warning(
-            "⚠️ Style atlas input is missing a half — not laying out this month", style_years=len(style_years), style_parents=len(style_shares)
+        return KeptPrevious(
+            f"the style atlas input is missing a half (style_years={len(style_years)}, style_parents={len(style_shares)}); "
+            f"{month.isoformat()} is not laid out"
         )
-        return 0
 
     pinned = [Sector(genre, ring_order, start, end, x, y) for _month, genre, ring_order, start, end, x, y in pinned_rows]
     shares: dict[str, dict[str, float]] = {}
@@ -571,7 +589,7 @@ def _style_landmark_rows(landmarks: Iterable[dict[str, Any]]) -> list[tuple[str,
 
 
 @_record_lifecycle("style_landmarks", "❌ Style landmarks computation failed")
-async def compute_and_store_style_landmarks(client: httpx.AsyncClient, pool: Any) -> int:
+async def compute_and_store_style_landmarks(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
     """Fetch each style's landmark masters and replace ``insights.style_landmark_masters`` with them.
 
     The delete and the inserts share one transaction, so a reader never sees a half-replaced
@@ -580,13 +598,12 @@ async def compute_and_store_style_landmarks(client: httpx.AsyncClient, pool: Any
     last good rows.
 
     Returns:
-        The number of rows written, 0 when the previous snapshot is kept.
+        The number of rows written, or :class:`KeptPrevious` when the previous snapshot is kept.
     """
     data = await _get_json(client, STYLE_LANDMARKS_PATH)
     landmarks: list[dict[str, Any]] = data.get("landmarks", [])
     if not landmarks:
-        logger.info("📊 No style landmarks returned — keeping the previous snapshot")
-        return 0
+        return KeptPrevious("the producer returned no style landmarks")
 
     rows = _style_landmark_rows(landmarks)
     async with pool.connection() as conn:
@@ -627,7 +644,7 @@ def _style_cotag_rows(cotags: Iterable[dict[str, Any]]) -> list[tuple[str, str, 
 
 
 @_record_lifecycle("style_cotags", "❌ Style co-tags computation failed")
-async def compute_and_store_style_cotags(client: httpx.AsyncClient, pool: Any) -> int:
+async def compute_and_store_style_cotags(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
     """Fetch each style's top co-tags and replace ``insights.style_cotags`` with them.
 
     The delete and the inserts share one transaction, so a reader never sees a half-replaced
@@ -636,13 +653,12 @@ async def compute_and_store_style_cotags(client: httpx.AsyncClient, pool: Any) -
     it would wipe the last good rows.
 
     Returns:
-        The number of rows written, 0 when the previous snapshot is kept.
+        The number of rows written, or :class:`KeptPrevious` when the previous snapshot is kept.
     """
     data = await _get_json(client, STYLE_COTAGS_PATH)
     cotags: list[dict[str, Any]] = data.get("cotags", [])
     if not cotags:
-        logger.info("📊 No style co-tags returned — keeping the previous snapshot")
-        return 0
+        return KeptPrevious("the producer returned no style co-tags")
 
     rows = _style_cotag_rows(cotags)
     async with pool.connection() as conn:
@@ -684,7 +700,7 @@ def _label_longevity_ranks(results: list[dict[str, Any]]) -> list[int]:
 
 
 @_record_lifecycle("label_longevity", "❌ Label longevity computation failed")
-async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any, limit: int = 50) -> int:
+async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any, limit: int = 50) -> int | KeptPrevious:
     """Compute label longevity and store results, placeholders included and flagged.
 
     The stored rows are the top ``limit`` real labels plus the placeholders that rank among them, so
@@ -693,7 +709,7 @@ async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any
     """
     results = await _fetch_from_api(client, LABEL_LONGEVITY_PATH, {"limit": limit, "include_placeholders": "true"})
     if not results:
-        return 0
+        return KeptPrevious("the producer returned no label longevity rows")
 
     ranks = _label_longevity_ranks(results)
     current_year = datetime.now(UTC).year
@@ -739,8 +755,12 @@ async def compute_and_store_anniversaries(
     current_year: int | None = None,
     current_month: int | None = None,
     milestone_years: list[int] | None = None,
-) -> int:
-    """Compute monthly anniversaries and store results."""
+) -> int | KeptPrevious:
+    """Compute monthly anniversaries and replace the month's stored rows with them.
+
+    Rows whose anniversary is not a milestone are skipped. When the producer returns nothing, or
+    nothing that is a milestone, the month's previous rows are kept rather than deleted.
+    """
     now = datetime.now(UTC)
     year = current_year or now.year
     month = current_month or now.month
@@ -755,9 +775,22 @@ async def compute_and_store_anniversaries(
         {"year": year, "month": month, "milestones": milestones_str},
     )
     if not results:
-        return 0
+        return KeptPrevious(f"the producer returned no anniversaries for {year}-{month:02d}")
 
-    rows_written = 0
+    rows: list[tuple[Any, ...]] = []
+    for row in results:
+        anniversary = year - int(row["release_year"])
+        if anniversary not in milestone_years:
+            logger.warning(
+                "⚠️ Skipping anniversary row — computed anniversary not in milestones",
+                master_id=row.get("master_id"),
+                anniversary=anniversary,
+            )
+            continue
+        rows.append((row["master_id"], row["title"], row.get("artist_name"), int(row["release_year"]), anniversary, month, year))
+    if not rows:
+        return KeptPrevious(f"none of the producer's {len(results)} anniversaries for {year}-{month:02d} is a milestone")
+
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
         async with conn.transaction(), conn.cursor() as cursor:
@@ -766,15 +799,7 @@ async def compute_and_store_anniversaries(
                 "DELETE FROM insights.monthly_anniversaries WHERE computed_year = %s AND computed_month = %s",
                 (year, month),
             )
-            for row in results:
-                anniversary = year - int(row["release_year"])
-                if anniversary not in milestone_years:
-                    logger.warning(
-                        "⚠️ Skipping anniversary row — computed anniversary not in milestones",
-                        master_id=row.get("master_id"),
-                        anniversary=anniversary,
-                    )
-                    continue
+            for values in rows:
                 await cursor.execute(
                     """
                         INSERT INTO insights.monthly_anniversaries
@@ -785,20 +810,19 @@ async def compute_and_store_anniversaries(
                         SET title = EXCLUDED.title, artist_name = EXCLUDED.artist_name,
                             anniversary = EXCLUDED.anniversary, computed_at = NOW()
                         """,
-                    (row["master_id"], row["title"], row.get("artist_name"), int(row["release_year"]), anniversary, month, year),
+                    values,
                 )
-                rows_written += 1
-    logger.info("💾 Monthly anniversaries stored", count=rows_written, year=year, month=month)
-    return rows_written
+    logger.info("💾 Monthly anniversaries stored", count=len(rows), year=year, month=month)
+    return len(rows)
 
 
 @_record_lifecycle("data_completeness", "❌ Data completeness computation failed")
-async def compute_and_store_data_completeness(client: httpx.AsyncClient, pool: Any) -> int:
-    """Compute data completeness and store results."""
+async def compute_and_store_data_completeness(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
+    """Compute data completeness and store results, keeping the previous snapshot when there are none."""
     # This endpoint's cold full scans need the extended read budget above.
     results = await _fetch_from_api(client, DATA_COMPLETENESS_PATH)
     if not results:
-        return 0
+        return KeptPrevious("the producer returned no data completeness rows")
 
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
@@ -972,7 +996,7 @@ async def _copy_rarity_pages(client: httpx.AsyncClient, cursor: Any, distributio
 
 
 @_record_lifecycle("release_rarity", "❌ Release rarity computation failed")
-async def compute_and_store_rarity(client: httpx.AsyncClient, pool: Any) -> int:
+async def compute_and_store_rarity(client: httpx.AsyncClient, pool: Any) -> int | KeptPrevious:
     """Walk the rarity pages from catalog-api and replace ``insights.release_rarity`` in one transaction.
 
     The counts come first because every page is ranked against them, and because the walk over them
@@ -982,8 +1006,7 @@ async def compute_and_store_rarity(client: httpx.AsyncClient, pool: Any) -> int:
     """
     distributions, release_total = await _sum_rarity_quality_counts(client)
     if not release_total:
-        logger.info("📊 No rarity score results to store")
-        return 0
+        return KeptPrevious("the producer's rarity quality counts cover no releases")
 
     logger.info("📊 Replacing release rarity scores", release_total=release_total)
     async with pool.connection() as conn:
@@ -1083,8 +1106,9 @@ async def _store_activity_summary(pool: Any, since: date, until: date, rows: Ite
     """Replace the summary rows covering ``[since, until)`` with ``rows``.
 
     The window is rewritten even when it is empty, which is where this differs from the
-    catalog-derived computations above: those leave the previous snapshot intact on an empty
-    producer result, because an empty result there means the producer had nothing to say. An
+    catalog-derived computations above: those keep the previous snapshot on an empty producer
+    result (see :class:`KeptPrevious`), because an empty result there means the producer had
+    nothing to say. An
     empty result here can mean a subject revoked consent, and the previous run's counts for
     that subject must not survive it.
     """
@@ -1157,9 +1181,9 @@ _REWRITES_WHEN_EMPTY: Final = frozenset({"activity_summary"})
 def _may_have_changed_rows(name: str, rows: int | None) -> bool:
     """Whether computation ``name``'s run, which reported ``rows`` (``None``: it failed), may have changed stored rows.
 
-    Only a run known to have changed nothing keeps the cache generation: one that completed with
-    zero rows, from a computation that leaves its previous snapshot intact when it has nothing to
-    write. A failed run counts as a possible change, because "failed" does not prove its
+    Only a run known to have changed nothing keeps the cache generation: one that reported zero
+    rows (a kept previous snapshot, or an atlas month already laid out), from a computation that
+    leaves its stored rows intact when it has nothing to write. A failed run counts as a possible change, because "failed" does not prove its
     transaction rolled back: one whose rows committed and whose ``completed`` status write then
     failed is reported as failed too.
     """

@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from datetime import UTC
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import TEST_CACHE_GENERATION
+
+
+# When the stored rows a read endpoint serves were written, as the row tuples carry it.
+ROWS_COMPUTED_AT = datetime(2026, 12, 14, 16, 47, 19, tzinfo=UTC)
 
 
 class TestHealthEndpoint:
@@ -81,8 +85,8 @@ class TestDataCompletenessNullScore:
         mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
         mock_cursor.fetchall = AsyncMock(
             return_value=[
-                ("artists", 1000, 0, 900, 800, 700, None),
-                ("releases", 2000, 1500, 1900, 1800, 1700, Decimal("89.67")),
+                ("artists", 1000, 0, 900, 800, 700, None, ROWS_COMPUTED_AT),
+                ("releases", 2000, 1500, 1900, 1800, 1700, Decimal("89.67"), ROWS_COMPUTED_AT),
             ]
         )
         _module._pool = mock_pg_pool
@@ -94,6 +98,7 @@ class TestDataCompletenessNullScore:
         assert response.status_code == 200
         by_type = {item["entity_type"]: item["completeness_pct"] for item in response.json()["items"]}
         assert by_type == {"artists": None, "releases": 89.67}
+        assert response.json()["computed_at"] == "2026-12-14T16:47:19Z"
 
 
 class TestComputationStatusEndpoint:
@@ -408,6 +413,7 @@ class TestReleaseRarityCacheIntegration:
                     ["vinyl"],
                     {"grooved": {"pressing_scarcity": 88.0}},
                     72.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -422,6 +428,7 @@ class TestReleaseRarityCacheIntegration:
         data = response.json()
         assert data["count"] == 1
         assert data["items"][0]["release_id"] == 1
+        assert data["computed_at"] == "2026-12-14T16:47:19Z"
         mock_cache.get.assert_called_once_with("insights:release-rarity:10", TEST_CACHE_GENERATION)
         mock_cache.set.assert_called_once()
 
@@ -459,6 +466,7 @@ class TestReleaseRarityCacheIntegration:
                     ["vinyl", "shellac"],
                     {"grooved": {"pressing_scarcity": 90.0}},
                     74.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -511,6 +519,7 @@ class TestReleaseRarityCacheIntegration:
                     ["digital"],
                     {},
                     38.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -558,7 +567,7 @@ class TestThisMonthCacheWithData:
 
         # Return non-empty rows
         mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
-        mock_cursor.fetchall = AsyncMock(return_value=[("100", "Album", "Artist", 1990, 25)])
+        mock_cursor.fetchall = AsyncMock(return_value=[("100", "Album", "Artist", 1990, 25, ROWS_COMPUTED_AT)])
         mock_cache.get.return_value = None
 
         from insights.insights import app
@@ -568,6 +577,7 @@ class TestThisMonthCacheWithData:
         assert response.status_code == 200
         data = response.json()
         assert data["count"] == 1
+        assert data["computed_at"] == "2026-12-14T16:47:19Z"
         # Non-empty results SHOULD be cached
         mock_cache.set.assert_called_once()
 

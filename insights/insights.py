@@ -38,6 +38,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from psycopg import InterfaceError, OperationalError
 from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, UndefinedTable
+from pydantic import TypeAdapter
 
 from insights import __version__
 from insights.cache import InsightsCache
@@ -59,6 +60,7 @@ from insights.style_atlas_read import read_style_atlas, read_style_cotags
 
 if TYPE_CHECKING:
     import concurrent.futures
+    from collections.abc import Iterable
 
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -546,6 +548,19 @@ async def health_check() -> JSONResponse:
     return JSONResponse(content=_health_data(database_error))
 
 
+_TIMESTAMP: TypeAdapter[datetime | None] = TypeAdapter(datetime | None)
+
+
+def _computed_at(stamps: Iterable[datetime]) -> str | None:
+    """The newest ``computed_at`` among the rows a response serves, as JSON, or null when it serves none.
+
+    Every response carries it, so a consumer can tell how old the data is: a run that kept the
+    previous snapshot leaves the rows, and so this time, where the run that wrote them put it.
+    """
+    newest: datetime | None = max(stamps, default=None)
+    return cast("str | None", _TIMESTAMP.dump_python(newest, mode="json"))
+
+
 @app.get("/api/insights/top-artists")
 async def top_artists(
     limit: int = Query(100, ge=1, le=500),
@@ -574,7 +589,7 @@ async def top_artists(
         rows = await cursor.fetchall()
 
     items = [ArtistCentralityItem(rank=r[0], artist_id=r[1], artist_name=r[2], edge_count=r[3]).model_dump() for r in rows]
-    result = {"metric": "centrality", "items": items, "count": len(items)}
+    result = {"metric": "centrality", "computed_at": _computed_at(r[4] for r in rows), "items": items, "count": len(items)}
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
@@ -608,11 +623,17 @@ async def genre_trends(genre: str = Query(...)) -> JSONResponse:
             (genre,),
         )
         rows = await cursor.fetchall()
+        # The table is replaced as a whole, so its snapshot time dates this answer even for a genre
+        # it has no rows for.
+        await cursor.execute("SELECT max(computed_at) FROM insights.genre_trends")
+        snapshot = await cursor.fetchone()
 
     trends = [GenreTrendItem(decade=r[1], release_count=r[2]).model_dump() for r in rows]
     peak = max(trends, key=lambda t: t["release_count"])["decade"] if trends else None
-    resp = GenreTrendsResponse(genre=genre, trends=[GenreTrendItem(**t) for t in trends], peak_decade=peak)
-    result = resp.model_dump()
+    resp = GenreTrendsResponse(
+        genre=genre, trends=[GenreTrendItem(**t) for t in trends], peak_decade=peak, computed_at=snapshot[0] if snapshot else None
+    )
+    result = resp.model_dump(mode="json")
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
@@ -642,7 +663,9 @@ async def label_longevity(
         if cached is not None:
             return JSONResponse(content=cached)
 
-    columns = "rank, label_id, label_name, first_year, last_year, years_active, total_releases, peak_decade, still_active, is_placeholder"
+    columns = (
+        "rank, label_id, label_name, first_year, last_year, years_active, total_releases, peak_decade, still_active, is_placeholder, computed_at"
+    )
     async with _pool.connection() as conn, conn.cursor() as cursor:
         cursor = cast("Any", cursor)
         if include_placeholders:
@@ -679,7 +702,7 @@ async def label_longevity(
         ).model_dump()
         for r in rows
     ]
-    result = {"items": items, "count": len(items)}
+    result = {"computed_at": _computed_at(r[10] for r in rows), "items": items, "count": len(items)}
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
@@ -719,7 +742,7 @@ async def release_rarity(limit: int = Query(50, ge=1, le=500)) -> JSONResponse:
             "SELECT release_id, title, artist_name, year, rarity_score, tier, "
             "hidden_gem_score, pressing_scarcity, label_catalog, "
             "format_rarity, temporal_scarcity, graph_isolation, "
-            "collection_prevalence, media_families, family_signals, medium_rarity "
+            "collection_prevalence, media_families, family_signals, medium_rarity, computed_at "
             "FROM insights.release_rarity ORDER BY rarity_score DESC LIMIT %s",
             (limit,),
         )
@@ -746,7 +769,7 @@ async def release_rarity(limit: int = Query(50, ge=1, le=500)) -> JSONResponse:
         ).model_dump()
         for r in rows
     ]
-    result = {"items": items, "count": len(items)}
+    result = {"computed_at": _computed_at(r[16] for r in rows), "items": items, "count": len(items)}
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
@@ -770,7 +793,7 @@ async def this_month() -> JSONResponse:
     async with _pool.connection() as conn, conn.cursor() as cursor:
         cursor = cast("Any", cursor)
         await cursor.execute(
-            "SELECT master_id, title, artist_name, release_year, anniversary "
+            "SELECT master_id, title, artist_name, release_year, anniversary, computed_at "
             "FROM insights.monthly_anniversaries "
             "WHERE computed_year = %s AND computed_month = %s "
             "ORDER BY anniversary DESC, release_year ASC",
@@ -788,7 +811,7 @@ async def this_month() -> JSONResponse:
         ).model_dump()
         for r in rows
     ]
-    result = {"month": now.month, "year": now.year, "items": items, "count": len(items)}
+    result = {"month": now.month, "year": now.year, "computed_at": _computed_at(r[5] for r in rows), "items": items, "count": len(items)}
     if _cache and items:
         # Only cache non-empty results to avoid caching stale empty data
         # on the 1st of a new month before the scheduler has run
@@ -814,7 +837,7 @@ async def data_completeness() -> JSONResponse:
         cursor = cast("Any", cursor)
         await cursor.execute(
             "SELECT entity_type, total_count, with_image, with_year, "
-            "with_country, with_genre, completeness_pct "
+            "with_country, with_genre, completeness_pct, computed_at "
             "FROM insights.data_completeness ORDER BY entity_type"
         )
         rows = await cursor.fetchall()
@@ -831,7 +854,7 @@ async def data_completeness() -> JSONResponse:
         ).model_dump()
         for r in rows
     ]
-    result = {"items": items, "count": len(items)}
+    result = {"computed_at": _computed_at(r[7] for r in rows), "items": items, "count": len(items)}
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
@@ -860,7 +883,7 @@ async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1
     async with _pool.connection() as conn, conn.cursor() as cursor:
         cursor = cast("Any", cursor)
         await cursor.execute(
-            "SELECT summary_date, dimension, dimension_key, record_count, subject_count, candidate_set_count "
+            "SELECT summary_date, dimension, dimension_key, record_count, subject_count, candidate_set_count, computed_at "
             "FROM insights.activity_summary "
             "WHERE summary_date >= %s "
             "ORDER BY summary_date DESC, dimension, dimension_key",
@@ -879,7 +902,7 @@ async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1
         ).model_dump(mode="json")
         for r in rows
     ]
-    result = {"days": days, "since": cutoff.isoformat(), "items": items, "count": len(items)}
+    result = {"days": days, "since": cutoff.isoformat(), "computed_at": _computed_at(r[6] for r in rows), "items": items, "count": len(items)}
     if _cache:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)

@@ -311,15 +311,20 @@ async def test_a_failed_run_is_logged_and_re_raised(mock_pg_pool: MagicMock) -> 
 # ── The read endpoint ───────────────────────────────────────────────────────
 
 
-def _summary_row(summary_date: date = date(2026, 9, 10), dimension: str = EVENT_TYPE_DIMENSION) -> tuple[Any, ...]:
-    return (summary_date, dimension, "recommendation.shown", 42, 7, None)
+SUMMARY_COMPUTED_AT = datetime(2026, 9, 10, 4, 0, tzinfo=UTC)
+
+
+def _summary_row(
+    summary_date: date = date(2026, 9, 10), dimension: str = EVENT_TYPE_DIMENSION, computed_at: datetime = SUMMARY_COMPUTED_AT
+) -> tuple[Any, ...]:
+    return (summary_date, dimension, "recommendation.shown", 42, 7, None, computed_at)
 
 
 def test_the_endpoint_returns_the_stored_rows(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
     """The endpoint serves the summary; it does not recompute it."""
     mock_pg_pool.connection().cursor().fetchall.return_value = [
-        _summary_row(),
-        (date(2026, 9, 10), POLICY_ID_DIMENSION, "policy-a", 9, 4, 3),
+        _summary_row(computed_at=SUMMARY_COMPUTED_AT - timedelta(days=1)),
+        (date(2026, 9, 10), POLICY_ID_DIMENSION, "policy-a", 9, 4, 3, SUMMARY_COMPUTED_AT),
     ]
 
     response = test_client.get("/api/insights/activity-summary")
@@ -337,6 +342,14 @@ def test_the_endpoint_returns_the_stored_rows(test_client: TestClient, mock_pg_p
         "candidate_set_count": None,
     }
     assert body["items"][1]["candidate_set_count"] == 3
+    # The age of the newest row served, so a consumer can tell how old the summary is.
+    assert body["computed_at"] == "2026-09-10T04:00:00Z"
+
+
+def test_the_endpoint_returns_a_null_computed_at_with_no_rows(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
+    mock_pg_pool.connection().cursor().fetchall.return_value = []
+
+    assert test_client.get("/api/insights/activity-summary").json()["computed_at"] is None
 
 
 def test_the_endpoint_reads_only_the_summary_table(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
