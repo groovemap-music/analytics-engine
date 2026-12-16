@@ -251,6 +251,20 @@ class TestReadTimeoutIsDiagnosable:
 
 class TestComputeAndStoreArtistCentrality:
     @pytest.mark.asyncio
+    async def test_a_dropped_unnamed_artist_does_not_leave_the_ranking_short(self) -> None:
+        from insights.computations import TOP_ARTISTS_STORED, compute_and_store_artist_centrality
+
+        upstream = [{"artist_id": f"a{i}", "artist_name": None if i == 7 else f"Artist {i}", "edge_count": 1000 - i} for i in range(150)]
+
+        async def fetch(_client: Any, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            return upstream[: params["limit"]]
+
+        with patch("insights.computations._fetch_from_api", side_effect=fetch):
+            rows = await compute_and_store_artist_centrality(AsyncMock(), _make_mock_pool())
+
+        assert rows == TOP_ARTISTS_STORED
+
+    @pytest.mark.asyncio
     async def test_fetches_from_api_and_stores_results(self) -> None:
         from insights.computations import compute_and_store_artist_centrality
 
@@ -264,7 +278,7 @@ class TestComputeAndStoreArtistCentrality:
             rows = await compute_and_store_artist_centrality(mock_client, mock_pool)
 
         assert rows == 1
-        mock_fetch.assert_called_once_with(mock_client, "/api/internal/insights/artist-centrality", {"limit": 100})
+        mock_fetch.assert_called_once_with(mock_client, "/api/internal/insights/artist-centrality", {"limit": 125})
 
     @pytest.mark.asyncio
     async def test_handles_empty_results(self) -> None:
