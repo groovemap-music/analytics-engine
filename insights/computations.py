@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import contextlib
 import time
 from collections import Counter
@@ -757,6 +758,17 @@ async def compute_and_store_label_longevity(client: httpx.AsyncClient, pool: Any
     return len(results)
 
 
+# Days before a month ends in which a cycle also computes the next month's anniversaries, so
+# "this month" is already populated when the month turns over (a cycle starts at an arbitrary
+# hour, and may not reach the new month's first day until after the first requests).
+ANNIVERSARY_LOOKAHEAD_DAYS: Final = 7
+
+
+def _next_month(year: int, month: int) -> tuple[int, int]:
+    """Return the (year, month) following ``year``/``month``."""
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
 @_record_lifecycle("anniversaries", "❌ Anniversaries computation failed")
 async def compute_and_store_anniversaries(
     client: httpx.AsyncClient,
@@ -769,11 +781,32 @@ async def compute_and_store_anniversaries(
 
     Rows whose anniversary is not a milestone are skipped. When the producer returns nothing, or
     nothing that is a milestone, the month's previous rows are kept rather than deleted.
+
+    Without an explicit month, the last ``ANNIVERSARY_LOOKAHEAD_DAYS`` days of a month also
+    compute the next month's rows, so the first request of the new month finds them. A failure
+    of that look-ahead is logged and does not fail the current month's computation.
     """
     now = datetime.now(UTC)
-    year = current_year or now.year
-    month = current_month or now.month
+    result = await _store_anniversaries(client, pool, current_year or now.year, current_month or now.month, milestone_years)
+    if current_year is None and current_month is None:
+        days_left = calendar.monthrange(now.year, now.month)[1] - now.day
+        if days_left < ANNIVERSARY_LOOKAHEAD_DAYS:
+            next_year, next_month = _next_month(now.year, now.month)
+            try:
+                await _store_anniversaries(client, pool, next_year, next_month, milestone_years)
+            except Exception as error:
+                logger.warning("⚠️ Next month's anniversaries failed", year=next_year, month=next_month, error=describe_exception(error))
+    return result
 
+
+async def _store_anniversaries(
+    client: httpx.AsyncClient,
+    pool: Any,
+    year: int,
+    month: int,
+    milestone_years: list[int] | None,
+) -> int | KeptPrevious:
+    """Compute and store one month's anniversaries."""
     if milestone_years is None:
         milestone_years = [25, 30, 40, 50, 75, 100]
 
