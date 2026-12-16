@@ -866,7 +866,7 @@ async def release_rarity(limit: int = Query(50, ge=1, le=500)) -> JSONResponse:
             "hidden_gem_score, pressing_scarcity, label_catalog, "
             "format_rarity, temporal_scarcity, graph_isolation, "
             "collection_prevalence, media_families, family_signals, medium_rarity, computed_at "
-            "FROM insights.release_rarity ORDER BY rarity_score DESC LIMIT %s",
+            "FROM insights.release_rarity ORDER BY rarity_score DESC, release_id ASC LIMIT %s",
             (limit,),
         )
         rows = await cursor.fetchall()
