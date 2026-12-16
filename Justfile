@@ -4,6 +4,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 pg18_image := "postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2"
 # Official pgvector image on PostgreSQL 18 (linux/amd64 manifest verified), for the embedding-pipeline suite.
 pgvector_pg18_image := "pgvector/pgvector:pg18@sha256:c29f30688a9ad961691bdf0ec1650717cc132a5814619d80f80463d6e4c42e47"
+# Official Valkey 9 image for the local development stack (`just dev-up`).
+valkey_image := "valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b"
 
 default:
     @just --list
@@ -56,7 +58,7 @@ coverage: test
 # Not run here: test_embedding_pipeline_integration.py and test_similar_artists_job_role_integration.py, which need pgvector (artist_embeddings, halfvec).
 test-integration-pg18:
     POSTGRES_INTEGRATION_IMAGE={{pg18_image}} \
-        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py" \
+        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py tests/integration/test_dev_stack_integration.py" \
         bash scripts/test-integration.sh -v
 
 # CI entry point: pull the pinned images (the script itself never pulls), then run the PG18 and pgvector tiers verbosely.
@@ -82,6 +84,22 @@ test-integration-pgvector:
 # `test-integration-pg19` recipe.
 test-integration-pg19:
     POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local bash scripts/test-integration.sh
+
+# PostgreSQL 18 with database-schema's own create_postgres_schema applied, Valkey, and a stub
+# catalog-api serving contracts/catalog-api/internal-insights/v1/ with synthetic data, all on
+# 127.0.0.1 with the values in .env.example (.env overrides). Never pulls an image: a missing one is
+# reported with its docker pull command. DEV_POSTGRES_IMAGE / DEV_VALKEY_IMAGE override the pins.
+# Start the local development stack (PostgreSQL + insights schema, Valkey, stub catalog).
+dev-up:
+    @DEV_POSTGRES_IMAGE="${DEV_POSTGRES_IMAGE:-{{pg18_image}}}" DEV_VALKEY_IMAGE="${DEV_VALKEY_IMAGE:-{{valkey_image}}}" bash scripts/dev-stack.sh up
+
+# Run the engine against the `just dev-up` stack.
+dev-run:
+    @bash scripts/dev-stack.sh run
+
+# Stop the `just dev-up` stack and delete its data.
+dev-down:
+    @bash scripts/dev-stack.sh down
 
 build:
     uv build --out-dir dist --clear
