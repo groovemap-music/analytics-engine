@@ -184,17 +184,44 @@ class TestTopArtistsCacheIntegration:
         mock_cache.set.assert_not_called()
 
 
+def _seed_rows(mock_pg_pool: AsyncMock, url: str) -> None:
+    """Give the two free-text endpoints a row, since an empty answer is deliberately not cached."""
+    cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
+    if "genre-trends" in url:
+        cursor.fetchall = AsyncMock(return_value=[("Rock", 1990, 5)])
+    elif "cotags" in url:
+        cursor.fetchall = AsyncMock(return_value=[("Disco", 7, 1, ROWS_COMPUTED_AT)])
+
+
 class TestGenreTrendsCacheIntegration:
     def test_cache_miss_queries_pg_and_stores(
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
     ) -> None:
         mock_cache.get.return_value = None
+        _seed_rows(mock_pg_pool, "genre-trends")
         response = test_client_with_cache.get("/api/insights/genre-trends?genre=Rock")
         assert response.status_code == 200
         mock_cache.get.assert_called_once_with("insights:genre-trends:Rock", TEST_CACHE_GENERATION)
         mock_cache.set.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "url",
+        ["/api/insights/genre-trends?genre=Nope", "/api/insights/style-atlas/cotags?style=Nope"],
+    )
+    def test_unknown_free_text_key_is_not_cached(
+        self,
+        test_client_with_cache: TestClient,
+        mock_cache: AsyncMock,
+        url: str,
+    ) -> None:
+        """An unknown genre/style answers empty and must not mint a day-long key in the shared Valkey."""
+        mock_cache.get.return_value = None
+        response = test_client_with_cache.get(url)
+        assert response.status_code == 200
+        mock_cache.set.assert_not_called()
 
     def test_cache_hit_returns_cached_data(
         self,
@@ -1248,10 +1275,12 @@ class TestCacheGenerationThreading:
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
         url: str,
         cache_key: str,
     ) -> None:
         mock_cache.get.return_value = None
+        _seed_rows(mock_pg_pool, url)
 
         response = test_client_with_cache.get(url)
 
@@ -1265,9 +1294,11 @@ class TestCacheGenerationThreading:
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
         url: str,
     ) -> None:
         """Ordering guard: generation() must precede get() (and therefore the DB read)."""
+        _seed_rows(mock_pg_pool, url)
         calls: list[str] = []
         mock_cache.generation = AsyncMock(side_effect=lambda: calls.append("generation") or TEST_CACHE_GENERATION)
         mock_cache.get = AsyncMock(side_effect=lambda *_a, **_k: calls.append("get"))

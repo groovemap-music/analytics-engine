@@ -757,7 +757,9 @@ async def genre_trends(genre: str = Query(...)) -> JSONResponse:
         genre=genre, trends=[GenreTrendItem(**t) for t in trends], peak_decade=peak, computed_at=snapshot[0] if snapshot else None
     )
     result = resp.model_dump(mode="json")
-    if _cache:
+    # The genre is caller-supplied free text: an unknown one has no rows, and caching its empty answer
+    # would let any caller mint a day-long key in a Valkey shared with catalog-api.
+    if _cache and trends:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
 
@@ -1081,7 +1083,9 @@ async def style_atlas_cotags(style: str = Query(...)) -> JSONResponse:
         cotags = await read_style_cotags(cursor, style)
 
     result = [cotag.model_dump(mode="json") for cotag in cotags]
-    if _cache:
+    # Caller-supplied free text: an unknown style has no co-tags, and its empty answer is not cached
+    # (see genre_trends).
+    if _cache and result:
         await _cache.set(cache_key, result, generation)
     return JSONResponse(content=result)
 
