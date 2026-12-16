@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from insights.catalog_api_contract import RARITY_PAGE_PATH, RARITY_QUALITY_COUNTS_PATH
 from insights.computations import (
@@ -80,7 +81,7 @@ _MOCK_RARITY_ITEMS = [
 # A grooved release: the grooved family extension claims it, so pressing_scarcity
 # and family_signals are populated (ADR 0007).
 _MOCK_GROOVED_RARITY_ITEM = {
-    "release_id": "grooved-1",
+    "release_id": 11,
     "title": "Grooved Release",
     "artist_name": "Grooved Artist",
     "year": 1975,
@@ -101,7 +102,7 @@ _MOCK_GROOVED_RARITY_ITEM = {
 # A non-grooved release: no family extension claims it, so pressing_scarcity is
 # null and family_signals is empty (ADR 0007).
 _MOCK_NON_GROOVED_RARITY_ITEM = {
-    "release_id": "digital-1",
+    "release_id": 12,
     "title": "Digital Release",
     "artist_name": "Digital Artist",
     "year": 2020,
@@ -361,7 +362,7 @@ class TestComputeAndStoreRarity:
 
         assert rows == 1
         (params,) = _copied_rows(mock_pool)
-        assert params[0] == "grooved-1"
+        assert params[0] == 11
         assert params[7] == 93.5  # pressing_scarcity
         assert params[13].obj == ["vinyl", "shellac"]  # media_families (Jsonb)
         assert params[14].obj == {"grooved": {"pressing_scarcity": 90.0}}  # family_signals (Jsonb)
@@ -379,7 +380,7 @@ class TestComputeAndStoreRarity:
 
         assert rows == 1
         (params,) = _copied_rows(mock_pool)
-        assert params[0] == "digital-1"
+        assert params[0] == 12
         assert params[7] is None  # pressing_scarcity
         assert params[13].obj == ["digital"]  # media_families (Jsonb)
         assert params[14].obj == {}  # family_signals (Jsonb)
@@ -395,6 +396,20 @@ class TestComputeAndStoreRarity:
 
         (params,) = _copied_rows(mock_pool)
         assert params[16:] == ([4, 9], [])  # an empty list is "none", distinct from a stream without the field
+
+    @pytest.mark.asyncio
+    async def test_a_row_that_breaks_the_contract_fails_the_run_before_it_is_copied(self) -> None:
+        broken = {k: v for k, v in _MOCK_RARITY_ITEMS[0].items() if k != "hidden_gem_score"}
+        api = _FakeApi([_rows("1"), [{**broken, "release_id": "2"}]])
+        mock_pool = _make_mock_pool()
+
+        async with api.client() as client:
+            with pytest.raises(ValidationError, match="hidden_gem_score"):
+                await compute_and_store_rarity(client, mock_pool)
+
+        assert [row[0] for row in _copied_rows(mock_pool)] == ["1"]
+        mock_conn = mock_pool.connection.return_value.__aenter__.return_value
+        assert isinstance(mock_conn.transaction.return_value.__aexit__.await_args.args[1], ValidationError)
 
     @pytest.mark.asyncio
     async def test_logs_failure(self) -> None:

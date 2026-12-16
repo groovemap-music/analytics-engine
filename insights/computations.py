@@ -37,6 +37,7 @@ from insights.catalog_api_contract import (
     STYLE_YEAR_COUNTS_MAX_PROCESSING_SECONDS,
     STYLE_YEAR_COUNTS_PATH,
 )
+from insights.models import ReleaseRarity
 from insights.style_atlas import Sector, build_layout, hull_check, movement, style_positions
 from insights.style_lifecycle import last_complete_year, style_lifecycles
 from insights.telemetry import computation_span, record_computation
@@ -1026,6 +1027,10 @@ async def _copy_rarity_pages(client: httpx.AsyncClient, cursor: Any, distributio
     after: str | None = ""
     while after is not None:
         page = await _rarity_request(client, "POST", RARITY_PAGE_PATH, after=after, body=distributions)
+        # A row the endpoint could not serve is a failed run, not a stored one: the error rolls the
+        # transaction back and the previous table stays. Validate before the COPY opens.
+        for row in page["items"]:
+            ReleaseRarity.model_validate(row)
         async with cursor.copy(_RARITY_COPY_SQL) as copy:
             for row in page["items"]:
                 await copy.write_row(_rarity_copy_row(row))
