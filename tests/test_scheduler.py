@@ -1,9 +1,17 @@
 """Tests for the insights scheduler loop."""
 
 import asyncio
+from collections.abc import Iterator  # noqa: TC003
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_previous_runs() -> Iterator[None]:
+    """These tests start the engine on an empty computation_log, so the first cycle runs everything."""
+    with patch("insights.insights._read_last_successes", new=AsyncMock(return_value={})):
+        yield
 
 
 class TestSchedulerLoop:
