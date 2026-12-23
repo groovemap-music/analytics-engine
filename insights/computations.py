@@ -1079,9 +1079,9 @@ async def compute_and_store_rarity(client: httpx.AsyncClient, pool: Any) -> int 
 
 # The table this computation writes and `/api/insights/activity-summary` reads. It is
 # DECLARED IN `database-schema`, not here: this repository contains no DDL and every other
-# `insights.*` table is created by that repository's `_INSIGHTS_STATEMENTS`. Adding the
-# table there is the filed follow-on; `tests/test_activity_summary.py` documents it and
-# keeps the SQL below agreeing with this name.
+# `insights.*` table is created by that repository's `create_postgres_schema`, which has
+# declared this one since the pinned 0.15.1. `tests/test_activity_summary.py` checks that
+# the pinned schema still declares it and keeps the SQL below agreeing with this name.
 ACTIVITY_SUMMARY_TABLE: Final = "insights.activity_summary"
 
 # Whole UTC days of activity each run summarises. Seven covers a week of daily runs with

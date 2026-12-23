@@ -48,12 +48,12 @@ coverage: test
 
 # Similar-artist tier: applies database-schema's own create_postgres_schema (the pinned
 # groovemap-database-schema runtime dependency; see tests/integration/conftest.py) to a
-# disposable official PostgreSQL 18 container -- the same digest database-schema's required
-# tier uses -- and runs the synthetic compact-COPY, publish and retire suite under the real
+# disposable official PostgreSQL 18 container -- the oldest server database-schema supports --
+# and runs the synthetic compact-COPY, publish and retire suite under the real
 # embedding_pipeline role, the style atlas's monthly writes against the real atlas tables, and the
 # rarity replacement, including a dropped connection mid-run.
 # Neither needs pgvector, so the bare image is enough.
-# There is no PostgreSQL 19 GA image yet; this is the tier that stands in for it.
+# PostgreSQL 19 is covered by test-integration-pg19 below, on the 19.0 GA release.
 # Also runs the data-completeness and interrupted-run suites, which need only the shared schema, and
 # the cache-cycle and consent suites: a scheduler cycle against a real Valkey (the dev stack's pinned
 # image, started beside PostgreSQL), and the activity summary's consent reads against the real
@@ -83,10 +83,10 @@ test-integration-pgvector:
         bash scripts/test-integration.sh -v
 
 # Advisory tier: the same schema, plus the vector extension and public.artist_embeddings, on
-# the existing local PG19 beta + pgvector image, running the whole integration suite including
-# the embedding pipeline's. Never builds the image itself -- reuses database-schema's own
-# `database-schema-postgres19-pgvector:local` tag, built by that repository's
-# `test-integration-pg19` recipe.
+# the existing local PostgreSQL 19 GA + pgvector image, running the whole integration suite
+# including the embedding pipeline's. Never builds the image itself -- reuses database-schema's
+# own `database-schema-postgres19-pgvector:local` tag, built onto the official
+# postgres:19-alpine by that repository's `test-integration` recipe.
 test-integration-pg19:
     POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local VALKEY_INTEGRATION_IMAGE={{valkey_image}} bash scripts/test-integration.sh
 

@@ -29,7 +29,7 @@ trap cleanup EXIT
 
 if ! docker image inspect "${postgres_image}" >/dev/null 2>&1; then
     echo "Image ${postgres_image} is not present locally." >&2
-    echo "PG18: docker pull it once. PG19: build it once with (cd ../database-schema && just test-integration-pg19)." >&2
+    echo "PG18: docker pull it once. PG19: build it once with (cd ../database-schema && just test-integration)." >&2
     echo "This script deliberately never builds or pulls it itself (disk budget)." >&2
     exit 1
 fi
