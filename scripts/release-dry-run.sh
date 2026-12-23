@@ -27,7 +27,7 @@ uv run pip-licenses \
   --ignore-packages groovemap-analytics-engine \
   --format=json \
   --with-urls \
-  --with-license-file \
+  --with-license-files \
   --no-license-path \
   --output-file=dist/THIRD_PARTY_NOTICES.json
 uv run python scripts/write-build-provenance.py
