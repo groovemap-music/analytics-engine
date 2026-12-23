@@ -649,7 +649,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
 
 app = FastAPI(
     title="GrooveMap Analytics Engine",
-    version="0.1.0",
+    version=__version__,
     description="Precomputed analytics and music trends",
     default_response_class=JSONResponse,
     lifespan=lifespan,

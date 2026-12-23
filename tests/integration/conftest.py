@@ -1,7 +1,7 @@
 """Shared fixtures for the PostgreSQL integration tiers.
 
 Run via `just test-integration-pg18` (the similar-artist suite, on the bare official PostgreSQL
-18 image) or `just test-integration-pg19` (everything, on the local PG19 beta + pgvector
+18 image) or `just test-integration-pg19` (everything, on the local PostgreSQL 19 + pgvector
 image), never directly: `scripts/test-integration.sh` starts the disposable container and
 supplies every environment variable `_required_env` below reads. See that script,
 `docs/embeddings.md` and `docs/similar_artists.md`.

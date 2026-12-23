@@ -38,6 +38,20 @@ class TestServiceIdentity:
         assert f"analytics-engine/{__version__} (+https://github.com/groovemap-music/analytics-engine)" == USER_AGENT
         assert SOURCE_URL == "https://github.com/groovemap-music/analytics-engine"
 
+    def test_openapi_document_reports_the_package_version(self) -> None:
+        from insights import __version__
+        from insights.insights import app
+
+        assert app.openapi()["info"]["version"] == __version__
+
+    def test_architecture_doc_states_the_promoted_contract_version(self) -> None:
+        from pathlib import Path
+
+        from insights.catalog_api_contract import CONTRACT_VERSION
+
+        doc = (Path(__file__).resolve().parent.parent / "docs" / "architecture.md").read_text()
+        assert f"fixes contract version `{CONTRACT_VERSION}`" in doc
+
 
 class TestReadApiExposure:
     """The read API has no authentication: it listens on loopback and hides its docs unless told otherwise."""
