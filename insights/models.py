@@ -28,6 +28,7 @@ class GenreTrendsResponse(BaseModel):
     genre: str
     trends: list[GenreTrendItem]
     peak_decade: int | None = None
+    computed_at: datetime | None = Field(default=None, description="When the stored genre trends were computed; null before the first run.")
 
 
 class LabelLongevityItem(BaseModel):
@@ -214,6 +215,7 @@ class StyleCotag(BaseModel):
     other: str
     release_count: int = Field(description="Distinct releases tagged with both styles.")
     rank: int = Field(description="1 to 25 within the style, by release count descending, then name.")
+    computed_at: datetime | None = Field(default=None, description="When the stored co-tags were computed.")
 
 
 class AtlasTimeline(BaseModel):

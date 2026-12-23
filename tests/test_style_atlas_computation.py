@@ -239,13 +239,16 @@ class TestTheEmptyResultRule:
         [{"style_years": [], "style_parents": []}, {"style_years": [{"style": "House", "year": 1990, "release_count": 30, "master_count": 3}]}],
         ids=["both-empty", "no-shares"],
     )
-    async def test_an_incomplete_producer_result_lays_out_nothing(self, body: dict[str, Any]) -> None:
+    async def test_an_incomplete_producer_result_lays_out_nothing(self, body: dict[str, Any], _no_computation_log: AsyncMock) -> None:
         atlas = _Atlas()
 
         written = await compute_and_store_style_atlas(_client(body), atlas.pool(), now=OCTOBER)
 
         assert written == 0
         assert atlas.sectors == {} and atlas.nodes == {}
+        # The month is not laid out, so the run is not "completed": the last layout stays the one served.
+        assert _no_computation_log.await_args.args[1:3] == ("style_atlas", "kept_previous")
+        assert "2026-10-01 is not laid out" in _no_computation_log.await_args.kwargs["error_message"]
 
 
 class TestTheFailurePath:

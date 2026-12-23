@@ -25,17 +25,38 @@ The stable repository interface is:
 - `just test` — run the isolated test suite with coverage.
 - `just coverage` — produce the same test coverage report used by CI.
 - `just contract-check` — verify the promoted `catalog-api` contract and generated binding.
-- `just test-integration-pg18` — run the similar-artist, style-atlas and rarity integration tier against a disposable PostgreSQL 18 container.
-- `just test-integration-pg19` — run the whole integration suite, including the embedding pipeline's, against the advisory PostgreSQL 19 beta + pgvector image.
+- `just test-integration-pg18` — run the similar-artist, style-atlas and rarity integration tier against a disposable PostgreSQL 18 container, plus a scheduler cycle against a disposable Valkey and the activity summary's consent reads.
+- `just test-integration-pg19` — run the whole integration suite, including the embedding pipeline's, against the advisory PostgreSQL 19 + pgvector image database-schema builds.
+- `just dev-up` / `just dev-run` / `just dev-down` — start a local PostgreSQL with the insights schema, Valkey and a stub catalog, run the engine against them, and remove them again; see [Local development](#local-development).
 - `just secret-scan` — scan Git history and the working tree with Gitleaks.
 - `just build` — create wheel and source distributions.
 - `just image` — build and inspect the non-root production image.
 - `just release-dry-run` — build checksums, SBOM, notices, and provenance without publishing.
 - `just bump-preview` — preview the Conventional Commits version and changelog without changing files.
 
+## Local development
+
+The engine needs three things to do any work: PostgreSQL with the `insights` schema, which `database-schema` owns and creates with its `create_postgres_schema`; Valkey; and a `catalog-api` to compute from. `just dev-up` provides all three on 127.0.0.1, so you can see the service work without a catalog, Neo4j or a deployment:
+
+```bash
+just dev-up    # PostgreSQL 18 + database-schema's create_postgres_schema, Valkey 9, stub catalog
+just dev-run   # the engine, configured from .env.example
+# about a minute later, in another terminal:
+curl http://localhost:8009/health                 # readiness: 200, "status": "healthy"
+curl http://localhost:8008/api/insights/status    # every computation "completed"
+curl http://localhost:8008/api/insights/top-artists
+just dev-down  # stop it all and delete its data
+```
+
+- The values live in the tracked [`.env.example`](.env.example); `just dev-up` and `just dev-run` read it, then `.env` (ignored) when there is one, so copy it to `.env` only to change a port or a password.
+- The schema is `database-schema`'s own, applied by `scripts/dev_schema.py` from the pinned `groovemap-database-schema` dependency, exactly as the integration tier applies it.
+- The stub catalog, `scripts/stub_catalog.py`, serves every operation in the promoted contract under `contracts/catalog-api/internal-insights/v1/` with a small synthetic catalog, and checks `X-Internal-Secret` as `catalog-api` does. It refuses to start if the contract gains an operation it does not serve, and its tests validate each response against the contract's schemas. Its log is `.dev/stub-catalog.log`.
+- The first computation cycle starts about 30 seconds after startup and takes a second or two against the stub. A restart within the interval (`INSIGHTS_SCHEDULE_HOURS`) re-runs only the computations that have not succeeded in it; see [Scheduling](docs/operations.md#scheduling) to choose the start time or the computations.
+- The containers use the same pinned images as the rest of the Justfile, and the script never pulls one: a missing image is reported with its `docker pull` command. `DEV_POSTGRES_IMAGE` and `DEV_VALKEY_IMAGE` override them.
+
 ## Runtime
 
-Run locally after setup, with the required variables below exported:
+Run after setup, with the required variables below exported (for the local stack, `just dev-run` does this):
 
 ```bash
 uv run analytics-engine
@@ -43,8 +64,11 @@ curl http://localhost:8009/health   # readiness probe
 curl http://localhost:8008/api/insights/status   # latest run of each computation
 ```
 
-- The readiness probe returns 200 when the service is healthy and 503 while PostgreSQL or the catalog client is unavailable.
-- The status endpoint returns 200 once the database pool is up and 503 (`Service not ready`) before that. Until the first cycle finishes, about 30 seconds after startup plus compute time, the computations show no completed run.
+- The read API on port 8008 has no authentication. It listens on `127.0.0.1` unless `INSIGHTS_BIND_HOST` says otherwise (the image sets `0.0.0.0` for its container network), and its `/docs` and `/openapi.json` are off unless `INSIGHTS_API_DOCS=true`. Keep 8008 on the internal network and never publish it; see [Runtime interfaces](docs/operations.md#runtime-interfaces).
+- The database must already hold the `insights` schema from `database-schema` (`create_postgres_schema`). Against a database that answers without it, the engine does not start: it logs one line, `❌ Analytics engine cannot start: PostgreSQL database '<name>' has no insights schema: apply database-schema's create_postgres_schema to it ...`, and exits with status 3.
+- The readiness probe queries PostgreSQL on every request. It returns 200 when the service is healthy, and 503 while PostgreSQL does not answer, the `insights` schema is missing, or the catalog client is not set up; `database_error` in the body says which (`unavailable`, `timeout`, `schema_missing`), and the log has the detail.
+- The status endpoint returns 200 once the database pool is up and 503 (`Service not ready`) before that. Like every read endpoint, it also returns 503 (`Database unavailable`) while PostgreSQL is down or the `insights` schema is missing. On a fresh database, until the first cycle finishes, about 30 seconds after startup plus compute time (or after the `INSIGHTS_SCHEDULE_START` time, when set), the computations show no completed run.
+- A computation whose producer answers with nothing to store keeps its previous rows and shows `kept_previous`, not `completed`; its `last_computed` stays the time of the run that wrote those rows. Every read endpoint returns `computed_at`, the time the rows it serves were written. See [operations](docs/operations.md).
 
 The package has a second, one-shot entry point, `analytics-engine-embeddings`. The deployment layer runs it once per catalog dump to build FastRP artist embeddings and, optionally, similar-artist lists. It is not part of the service process. See [the embeddings guide](docs/embeddings.md) and [its configuration](docs/operations.md#the-embedding-pipeline-analytics-engine-embeddings).
 

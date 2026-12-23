@@ -2,7 +2,8 @@
 
 Uses cache-aside (lazy loading) with a **generation-versioned key namespace**.
 All operations are safe — Valkey failures fall through silently so the service
-can always fall back to PostgreSQL.
+can always fall back to PostgreSQL. After a failed call the cache is skipped for a short
+cooldown, so a hung Valkey costs one client timeout, not one per cache call per request.
 
 Why a generation, not a plain DELETE
 ------------------------------------
@@ -29,10 +30,30 @@ generation's namespace — which nobody reads any more — while readers arrivin
 after the bump miss cleanly and repopulate from the new data. There is no
 ordering requirement between the endpoint's ``set`` and the scheduler's
 invalidation at all.
+
+A bump that fails is owed, not forgotten
+----------------------------------------
+The bump is the only thing that retires answers cached before a recompute, and
+those answers live for a full schedule interval. When the INCR fails (Valkey
+restarting, a dropped connection), the scheduler cannot just log it and move on:
+the previous generation's entries would keep answering with the old rows until
+their TTL, behind a computation reported ``completed``. So a failed bump is
+*owed*. While one is owed the cache is bypassed entirely — reads miss and writes
+are dropped, so every request answers from PostgreSQL — and a background task
+retries the bump with backoff until it succeeds. Only a successful bump settles
+the debt, and only if no later bump failed meanwhile (that one retired rows the
+successful INCR may have preceded).
+
+The debt lives in this process, which runs both the scheduler and the read
+endpoints. A restart would lose it, so the service also advances the generation
+once at startup (see ``insights.insights._initialize_cache``).
 """
 
+import asyncio
+import contextlib
 import json
 import re
+import time
 from typing import Any
 
 import structlog
@@ -71,12 +92,52 @@ def generation_key() -> str:
     return valkey_key(GENERATION_KEY_NAME)
 
 
+# Backoff for retrying an owed generation bump: the first retry comes quickly (a Valkey
+# restart is usually brief), later ones settle at a pace that does not flood the log.
+RETRY_INITIAL_DELAY_S = 1.0
+RETRY_MAX_DELAY_S = 60.0
+
+
+# After a Valkey call fails, skip the cache for this long. A hung Valkey otherwise costs every
+# request one client timeout per cache call (generation, get, set) for as long as the hang lasts.
+FAILURE_COOLDOWN_S = 5.0
+
+
 class InsightsCache:
     """Valkey cache for precomputed insight results, keyed by generation."""
 
-    def __init__(self, valkey: Any, ttl_seconds: int) -> None:
+    def __init__(
+        self,
+        valkey: Any,
+        ttl_seconds: int,
+        *,
+        retry_initial_delay_s: float = RETRY_INITIAL_DELAY_S,
+        retry_max_delay_s: float = RETRY_MAX_DELAY_S,
+        failure_cooldown_s: float = FAILURE_COOLDOWN_S,
+    ) -> None:
         self._valkey = valkey
         self._ttl = ttl_seconds
+        self._retry_initial_delay_s = retry_initial_delay_s
+        self._retry_max_delay_s = retry_max_delay_s
+        # True from a failed generation bump until a later one succeeds; the cache is bypassed meanwhile.
+        self._bump_owed = False
+        # Counts failed bumps, so a success can tell whether one failed while its INCR was in flight.
+        self._failed_bumps = 0
+        self._retry_task: asyncio.Task[None] | None = None
+        self._failure_cooldown_s = failure_cooldown_s
+        # time.monotonic() before which the cache is skipped, set by a failed read or write.
+        self._skip_until = 0.0
+
+    def _in_cooldown(self) -> bool:
+        return time.monotonic() < self._skip_until
+
+    def _note_failure(self) -> None:
+        self._skip_until = time.monotonic() + self._failure_cooldown_s
+
+    @property
+    def bump_owed(self) -> bool:
+        """Whether a generation bump failed and has not yet been made good (the cache is bypassed)."""
+        return self._bump_owed
 
     @staticmethod
     def versioned_key(key: str, generation: int) -> str:
@@ -88,30 +149,44 @@ class InsightsCache:
         suffix = key.removeprefix("insights:")
         return valkey_key("insights", f"g{generation}", suffix)
 
-    async def generation(self) -> int:
-        """Return the current cache generation.
+    async def generation(self) -> int | None:
+        """Return the current cache generation, or ``None`` when it is not known.
 
         Callers MUST read this *before* their database read, and pass the same
         value to both :meth:`get` and :meth:`set`, so a request that straddles a
         recompute writes to the generation it actually read from.
 
-        Returns ``0`` when the counter is unset or Valkey is unavailable.
+        Returns ``0`` when the counter is unset. Returns ``None`` — which :meth:`get`
+        and :meth:`set` treat as "bypass the cache" — while a generation bump is
+        owed (the stored counter still names the generation holding superseded
+        answers) or when the counter cannot be read (any guess could name a
+        generation holding superseded answers).
         """
+        if self._bump_owed or self._in_cooldown():
+            return None
         try:
             raw = await self._valkey.get(generation_key())
             if raw is None:
                 return 0
             return int(raw)
         except Exception:
-            logger.debug("⚠️ Cache generation read failed, using generation 0")
-            return 0
+            self._note_failure()
+            logger.debug("⚠️ Cache generation read failed, bypassing the cache")
+            return None
 
-    async def get(self, key: str, generation: int) -> CachedValue | None:
-        """Get a cached value from ``generation``. Returns None on miss or Valkey error.
+    async def get(self, key: str, generation: int | None) -> CachedValue | None:
+        """Get a cached value from ``generation``. Returns None on miss, bypass or Valkey error.
 
-        Records ``groovemap.api.cache`` for every read; a Valkey error counts as a miss,
-        matching this method's own fall-through-to-database behavior.
+        The cache is bypassed (a miss, without touching Valkey) when ``generation`` is
+        unknown or a generation bump is owed — checked here too, because the bump may
+        have failed after the caller read the generation.
+
+        Records ``groovemap.api.cache`` for every read; a Valkey error or a bypass counts
+        as a miss, matching this method's own fall-through-to-database behavior.
         """
+        if generation is None or self._bump_owed or self._in_cooldown():
+            record_cache_read(hit=False)
+            return None
         try:
             raw = await self._valkey.get(self.versioned_key(key, generation))
             if raw is None:
@@ -121,16 +196,21 @@ class InsightsCache:
             record_cache_read(hit=True)
             return result
         except Exception:
+            self._note_failure()
             logger.debug("⚠️ Cache get failed, falling through to database", key=key)
             record_cache_read(hit=False)
             return None
 
-    async def set(self, key: str, value: CachedValue, generation: int) -> None:
+    async def set(self, key: str, value: CachedValue, generation: int | None) -> None:
         """Cache a value in ``generation`` with TTL. Silently fails if Valkey is down.
 
         Writing into a superseded generation is harmless by construction: those
-        keys are unreachable and expire on their own.
+        keys are unreachable and expire on their own. Nothing is written when
+        ``generation`` is unknown or a bump is owed: the generation still being
+        served would then hold the value, whatever rows it was read from.
         """
+        if generation is None or self._bump_owed or self._in_cooldown():
+            return
         try:
             await self._valkey.set(
                 self.versioned_key(key, generation),
@@ -138,10 +218,11 @@ class InsightsCache:
                 ex=self._ttl,
             )
         except Exception:
+            self._note_failure()
             logger.debug("⚠️ Cache set failed", key=key)
 
-    async def invalidate_all(self) -> None:
-        """Retire the current generation and reclaim its keys.
+    async def invalidate_all(self) -> bool:
+        """Retire the current generation and reclaim its keys; return whether the generation advanced.
 
         Bumping the generation is what actually invalidates: it happens
         atomically (INCR) and takes effect for every subsequent reader
@@ -149,15 +230,57 @@ class InsightsCache:
         memory sooner than the TTL would; keys belonging to the new generation
         are deliberately skipped, since a request may already have populated
         them from freshly committed data.
+
+        Never raises. When the bump fails it is owed: the cache is bypassed and a
+        background task retries it until it succeeds (see the module docstring).
         """
+        failed_before = self._failed_bumps
         try:
             generation = int(await self._valkey.incr(generation_key()))
         except Exception:
-            logger.warning("⚠️ Cache generation bump failed — cache may serve stale data until TTL")
-            return
+            self._owe_bump()
+            return False
 
+        # A bump that failed while this INCR was in flight may have retired rows committed
+        # after it, so only a bump with no later failure settles the debt.
+        if self._bump_owed and self._failed_bumps == failed_before:
+            self._bump_owed = False
+            logger.info("✅ Owed cache generation bump made good, cache back in use", generation=generation)
         logger.info("🔄 Cache generation advanced", generation=generation)
 
+        await self._reclaim_superseded(generation)
+        return True
+
+    async def aclose(self) -> None:
+        """Stop retrying an owed bump. Call before closing the Valkey client."""
+        task, self._retry_task = self._retry_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _owe_bump(self) -> None:
+        """Record a failed bump: bypass the cache and make sure a retry is scheduled."""
+        self._failed_bumps += 1
+        if not self._bump_owed:
+            logger.warning("⚠️ Cache generation bump failed — bypassing the cache until a retry succeeds")
+        self._bump_owed = True
+        if self._retry_task is None or self._retry_task.done():
+            self._retry_task = asyncio.create_task(self._retry_owed_bump(), name="insights-cache-bump-retry")
+
+    async def _retry_owed_bump(self) -> None:
+        """Retry the owed bump with capped exponential backoff until one settles it."""
+        delay = self._retry_initial_delay_s
+        attempts = 0
+        while self._bump_owed:
+            await asyncio.sleep(delay)
+            attempts += 1
+            if not await self.invalidate_all():
+                logger.debug("⚠️ Owed cache generation bump retry failed", attempts=attempts, next_retry_s=delay)
+            delay = min(delay * 2, self._retry_max_delay_s)
+
+    async def _reclaim_superseded(self, generation: int) -> None:
+        """Delete keys from generations before ``generation`` (housekeeping; failures are non-fatal)."""
         current_prefix = valkey_key("insights", f"g{generation}") + ":"
         try:
             cursor: str | int = "0"

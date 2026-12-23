@@ -6,12 +6,52 @@ from typing import cast
 
 from common.config import _build_postgres_connstr, _build_valkey_url, get_secret, resolve_postgres_pool_sizes
 
+from insights.computations import COMPUTATION_NAMES
+
 
 # VALKEY_LEGACY_KEYS, shared with catalog-api: off | read (default) | migrate. This service
 # only caches recomputable results, so there is nothing to read or copy across: "off" and
 # "read" both leave keys written before key prefixes existed alone, and "migrate" deletes
 # them, which is only for a stack that ran unprefixed on its own dedicated Valkey.
 LEGACY_KEY_MODES = ("off", "read", "migrate")
+
+
+def parse_schedule_start(value: str | None) -> int | None:
+    """Parse ``INSIGHTS_SCHEDULE_START`` (``H``, ``HH`` or ``HH:MM``, UTC) into minutes after midnight.
+
+    Unset or blank means no start time: the first cycle runs shortly after startup. Anything else
+    that is not a valid time of day is refused rather than ignored, because the operator set it
+    to keep the cycle away from something (a catalog reload), and silently running at another
+    time would defeat that.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    hour_text, _, minute_text = text.partition(":")
+    try:
+        hour = int(hour_text)
+        minute = int(minute_text) if minute_text else 0
+    except ValueError:
+        hour = minute = -1
+    if not (0 <= hour <= 23 and 0 <= minute <= 59) or (minute_text and len(minute_text) != 2):
+        raise ValueError(f"INSIGHTS_SCHEDULE_START must be a UTC time of day as HH or HH:MM (00:00 to 23:59), got {text!r}")
+    return hour * 60 + minute
+
+
+def parse_computations(value: str | None) -> tuple[str, ...]:
+    """Parse ``INSIGHTS_COMPUTATIONS``, the comma-separated computations the scheduler runs.
+
+    Unset or blank enables every computation. The result is in run order, whatever order the
+    names were given in. An unknown name is refused, since a misspelt one would otherwise
+    disable the computation it meant without a word.
+    """
+    names = {name.strip() for name in (value or "").split(",") if name.strip()}
+    if not names:
+        return COMPUTATION_NAMES
+    unknown = sorted(names.difference(COMPUTATION_NAMES))
+    if unknown:
+        raise ValueError(f"INSIGHTS_COMPUTATIONS names unknown computations {', '.join(unknown)}; choose from {', '.join(COMPUTATION_NAMES)}")
+    return tuple(name for name in COMPUTATION_NAMES if name in names)
 
 
 @dataclass(frozen=True)
@@ -28,6 +68,10 @@ class InsightsConfig:
     valkey_url: str = "valkey://localhost:6379/0"
     valkey_legacy_keys: str = "read"
     schedule_hours: int = 24
+    # Minutes after midnight UTC at which cycles start (every ``schedule_hours`` from then), or
+    # None to start the first cycle shortly after startup.
+    schedule_start_minute: int | None = None
+    computations: tuple[str, ...] = COMPUTATION_NAMES
     milestone_years: tuple[int, ...] = (25, 30, 40, 50, 75, 100)
     internal_secret: str | None = field(default=None, repr=False)
 
@@ -75,6 +119,8 @@ class InsightsConfig:
             valkey_url=_build_valkey_url(),
             valkey_legacy_keys=valkey_legacy_keys,
             schedule_hours=schedule_hours,
+            schedule_start_minute=parse_schedule_start(getenv("INSIGHTS_SCHEDULE_START")),
+            computations=parse_computations(getenv("INSIGHTS_COMPUTATIONS")),
             milestone_years=milestone_years,
             internal_secret=get_secret("INSIGHTS_INTERNAL_SECRET") or None,
         )

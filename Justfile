@@ -4,6 +4,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 pg18_image := "postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2"
 # Official pgvector image on PostgreSQL 18 (linux/amd64 manifest verified), for the embedding-pipeline suite.
 pgvector_pg18_image := "pgvector/pgvector:pg18@sha256:c29f30688a9ad961691bdf0ec1650717cc132a5814619d80f80463d6e4c42e47"
+# Official Valkey 9 image for the local development stack (`just dev-up`).
+valkey_image := "valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b"
 
 default:
     @just --list
@@ -46,23 +48,28 @@ coverage: test
 
 # Similar-artist tier: applies database-schema's own create_postgres_schema (the pinned
 # groovemap-database-schema runtime dependency; see tests/integration/conftest.py) to a
-# disposable official PostgreSQL 18 container -- the same digest database-schema's required
-# tier uses -- and runs the synthetic compact-COPY, publish and retire suite under the real
+# disposable official PostgreSQL 18 container -- the oldest server database-schema supports --
+# and runs the synthetic compact-COPY, publish and retire suite under the real
 # embedding_pipeline role, the style atlas's monthly writes against the real atlas tables, and the
 # rarity replacement, including a dropped connection mid-run.
 # Neither needs pgvector, so the bare image is enough.
-# There is no PostgreSQL 19 GA image yet; this is the tier that stands in for it.
-# Also runs the data-completeness and interrupted-run suites, which need only the shared schema.
+# PostgreSQL 19 is covered by test-integration-pg19 below, on the 19.0 GA release.
+# Also runs the data-completeness and interrupted-run suites, which need only the shared schema, and
+# the cache-cycle and consent suites: a scheduler cycle against a real Valkey (the dev stack's pinned
+# image, started beside PostgreSQL), and the activity summary's consent reads against the real
+# activity schema.
 # Not run here: test_embedding_pipeline_integration.py and test_similar_artists_job_role_integration.py, which need pgvector (artist_embeddings, halfvec).
 test-integration-pg18:
     POSTGRES_INTEGRATION_IMAGE={{pg18_image}} \
-        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py" \
+        VALKEY_INTEGRATION_IMAGE={{valkey_image}} \
+        INTEGRATION_TESTS="tests/integration/test_similar_artists_integration.py tests/integration/test_style_atlas_integration.py tests/integration/test_rarity_integration.py tests/integration/test_label_longevity_integration.py tests/integration/test_data_completeness_integration.py tests/integration/test_interrupted_runs_integration.py tests/integration/test_dev_stack_integration.py tests/integration/test_cache_cycle_integration.py tests/integration/test_activity_consent_integration.py" \
         bash scripts/test-integration.sh -v
 
 # CI entry point: pull the pinned images (the script itself never pulls), then run the PG18 and pgvector tiers verbosely.
 test-integration-ci:
     docker pull {{pg18_image}}
     docker pull {{pgvector_pg18_image}}
+    docker pull {{valkey_image}}
     just test-integration-pg18
     just test-integration-pgvector
 
@@ -76,12 +83,28 @@ test-integration-pgvector:
         bash scripts/test-integration.sh -v
 
 # Advisory tier: the same schema, plus the vector extension and public.artist_embeddings, on
-# the existing local PG19 beta + pgvector image, running the whole integration suite including
-# the embedding pipeline's. Never builds the image itself -- reuses database-schema's own
-# `database-schema-postgres19-pgvector:local` tag, built by that repository's
-# `test-integration-pg19` recipe.
+# the existing local PostgreSQL 19 GA + pgvector image, running the whole integration suite
+# including the embedding pipeline's. Never builds the image itself -- reuses database-schema's
+# own `database-schema-postgres19-pgvector:local` tag, built onto the official
+# postgres:19-alpine by that repository's `test-integration` recipe.
 test-integration-pg19:
-    POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local bash scripts/test-integration.sh
+    POSTGRES_INTEGRATION_IMAGE=database-schema-postgres19-pgvector:local VALKEY_INTEGRATION_IMAGE={{valkey_image}} bash scripts/test-integration.sh
+
+# PostgreSQL 18 with database-schema's own create_postgres_schema applied, Valkey, and a stub
+# catalog-api serving contracts/catalog-api/internal-insights/v1/ with synthetic data, all on
+# 127.0.0.1 with the values in .env.example (.env overrides). Never pulls an image: a missing one is
+# reported with its docker pull command. DEV_POSTGRES_IMAGE / DEV_VALKEY_IMAGE override the pins.
+# Start the local development stack (PostgreSQL + insights schema, Valkey, stub catalog).
+dev-up:
+    @DEV_POSTGRES_IMAGE="${DEV_POSTGRES_IMAGE:-{{pg18_image}}}" DEV_VALKEY_IMAGE="${DEV_VALKEY_IMAGE:-{{valkey_image}}}" bash scripts/dev-stack.sh up
+
+# Run the engine against the `just dev-up` stack.
+dev-run:
+    @bash scripts/dev-stack.sh run
+
+# Stop the `just dev-up` stack and delete its data.
+dev-down:
+    @bash scripts/dev-stack.sh down
 
 build:
     uv build --out-dir dist --clear

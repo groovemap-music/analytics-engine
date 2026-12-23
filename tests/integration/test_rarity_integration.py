@@ -17,6 +17,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from common import parse_postgres_host_port
+from pydantic import ValidationError
 
 from insights import computations
 from insights.catalog_api_contract import RARITY_PAGE_PATH
@@ -53,6 +54,11 @@ def _item(release_id: str, **overrides: Any) -> dict[str, Any]:
         "rarity_score": 12.5,
         "tier": "rare",
         "hidden_gem_score": 3.0,
+        # The contract requires these four numbers on every row; the producer always scores them.
+        "label_catalog": 0.5,
+        "temporal_scarcity": 0.25,
+        "graph_isolation": 0.3,
+        "collection_prevalence": 0.1,
         "media_families": ["vinyl"],
         "family_signals": {"grooved": {"pressing_scarcity": 92.0}},
         "medium_rarity": 7.0,
@@ -129,17 +135,17 @@ async def test_copy_round_trips_escaping_nulls_and_jsonb(schema_owner_pool: Asyn
     awkward = 'tab\t newline\n back\\slash "quote" {brace} \\N 日本語'
     items = [
         _item("1", title=awkward, artist_name=""),
-        _item("2", year=None, hidden_gem_score=None, media_families=[], family_signals={}, medium_rarity=None),
-        _item("3", title=None),
+        # Only year, pressing_scarcity and medium_rarity may be null in the contract.
+        _item("2", year=None, media_families=[], family_signals={}, medium_rarity=None, pressing_scarcity=None),
+        _item("3"),
     ]
-    items[2].pop("artist_name")
 
     assert await _store(schema_owner_pool, items) == 3
 
     rows = await _rows(schema_owner_pool)
     assert rows[0] == (1, awkward, "", 1970, 12.5, "rare", 3.0, None, ["vinyl"], {"grooved": {"pressing_scarcity": 92.0}}, 7.0, [10, 2**40], [5])
-    assert rows[1] == (2, "Plain", "Artist", None, 12.5, "rare", None, None, [], {}, None, [10, 2**40], [5])
-    assert rows[2][1] is None  # an explicit None title stays NULL, not the empty string
+    assert rows[1] == (2, "Plain", "Artist", None, 12.5, "rare", 3.0, None, [], {}, None, [10, 2**40], [5])
+    assert rows[2][1] == "Plain"
 
 
 async def test_label_and_artist_ids_are_stored_and_an_older_stream_still_loads(schema_owner_pool: AsyncPostgreSQLPool) -> None:
@@ -172,6 +178,18 @@ async def test_a_failing_row_rolls_back_the_replacement_and_keeps_the_previous_t
 
     with pytest.raises(psycopg.errors.UniqueViolation):
         await _store(schema_owner_pool, [_item("5"), _item("6"), _item("5")])
+
+    assert await _rows(schema_owner_pool) == before
+
+
+async def test_a_row_missing_a_contract_signal_fails_the_run_and_keeps_the_previous_table(schema_owner_pool: AsyncPostgreSQLPool) -> None:
+    await _store(schema_owner_pool, [_item("1"), _item("2")])
+    before = await _rows(schema_owner_pool)
+    broken = _item("3")
+    del broken["label_catalog"]
+
+    with pytest.raises(ValidationError, match="label_catalog"):
+        await _store(schema_owner_pool, [_item("5"), broken])
 
     assert await _rows(schema_owner_pool) == before
 

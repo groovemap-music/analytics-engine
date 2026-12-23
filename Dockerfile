@@ -47,7 +47,11 @@ RUN groupadd --gid 1000 groovemap && \
 WORKDIR /app
 COPY --from=builder --chown=1000:1000 /app/.venv /app/.venv
 
+# The API listens on loopback outside a container. Here it must take its peers' connections over the
+# container network (catalog-api proxies to insights:8008); keep that network private and never
+# publish 8008, because the read API has no authentication.
 ENV HOME=/home/groovemap \
+    INSIGHTS_BIND_HOST=0.0.0.0 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH"

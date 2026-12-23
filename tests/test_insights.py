@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from datetime import UTC
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import TEST_CACHE_GENERATION
+
+
+# When the stored rows a read endpoint serves were written, as the row tuples carry it.
+ROWS_COMPUTED_AT = datetime(2026, 12, 14, 16, 47, 19, tzinfo=UTC)
 
 
 class TestHealthEndpoint:
@@ -34,6 +38,67 @@ class TestServiceIdentity:
         assert f"analytics-engine/{__version__} (+https://github.com/groovemap-music/analytics-engine)" == USER_AGENT
         assert SOURCE_URL == "https://github.com/groovemap-music/analytics-engine"
 
+    def test_openapi_document_reports_the_package_version(self) -> None:
+        from insights import __version__
+        from insights.insights import app
+
+        assert app.openapi()["info"]["version"] == __version__
+
+    def test_architecture_doc_states_the_promoted_contract_version(self) -> None:
+        from pathlib import Path
+
+        from insights.catalog_api_contract import CONTRACT_VERSION
+
+        doc = (Path(__file__).resolve().parent.parent / "docs" / "architecture.md").read_text()
+        assert f"fixes contract version `{CONTRACT_VERSION}`" in doc
+
+
+class TestReadApiExposure:
+    """The read API has no authentication: it listens on loopback and hides its docs unless told otherwise."""
+
+    def test_server_binds_loopback_when_no_bind_host_is_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import insights.insights as module
+
+        monkeypatch.delenv("INSIGHTS_BIND_HOST", raising=False)
+        with patch.object(module.uvicorn, "run") as run:
+            module.main()
+        assert run.call_args.kwargs["host"] == "127.0.0.1"
+        assert run.call_args.kwargs["port"] == 8008
+
+    def test_an_empty_bind_host_still_means_loopback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from insights.insights import bind_host
+
+        monkeypatch.setenv("INSIGHTS_BIND_HOST", "  ")
+        assert bind_host() == "127.0.0.1"
+
+    def test_server_binds_the_configured_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import insights.insights as module
+
+        monkeypatch.setenv("INSIGHTS_BIND_HOST", "0.0.0.0")  # noqa: S104 - the value under test
+        with patch.object(module.uvicorn, "run") as run:
+            module.main()
+        assert run.call_args.kwargs["host"] == "0.0.0.0"  # noqa: S104 - the value under test
+
+    @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+    def test_api_docs_are_not_served_by_default(self, test_client: TestClient, path: str) -> None:
+        assert test_client.get(path).status_code == 404
+
+    @pytest.mark.parametrize("value", [None, "", "false", "0", "ture"])
+    def test_api_docs_stay_off_unless_explicitly_enabled(self, value: str | None) -> None:
+        from insights.insights import api_docs_urls
+
+        assert api_docs_urls(value) == {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+    @pytest.mark.parametrize("value", ["true", "1", "YES", " on "])
+    def test_api_docs_can_be_enabled(self, value: str) -> None:
+        from fastapi import FastAPI
+
+        from insights.insights import api_docs_urls
+
+        client = TestClient(FastAPI(**api_docs_urls(value)))
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+
 
 class TestTopArtistsEndpoint:
     def test_returns_200(self, test_client: TestClient) -> None:
@@ -43,6 +108,16 @@ class TestTopArtistsEndpoint:
     def test_with_limit(self, test_client: TestClient) -> None:
         response = test_client.get("/api/insights/top-artists?limit=10")
         assert response.status_code == 200
+
+
+class TestLimitNeverExceedsWhatIsStored:
+    @pytest.mark.parametrize(
+        ("path", "stored"),
+        [("/api/insights/top-artists", 100), ("/api/insights/label-longevity", 50)],
+    )
+    def test_limit_above_the_stored_row_count_is_refused(self, test_client: TestClient, path: str, stored: int) -> None:
+        assert test_client.get(f"{path}?limit={stored}").status_code == 200
+        assert test_client.get(f"{path}?limit={stored + 1}").status_code == 422
 
 
 class TestGenreTrendsEndpoint:
@@ -81,8 +156,8 @@ class TestDataCompletenessNullScore:
         mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
         mock_cursor.fetchall = AsyncMock(
             return_value=[
-                ("artists", 1000, 0, 900, 800, 700, None),
-                ("releases", 2000, 1500, 1900, 1800, 1700, Decimal("89.67")),
+                ("artists", 1000, 0, 900, 800, 700, None, ROWS_COMPUTED_AT),
+                ("releases", 2000, 1500, 1900, 1800, 1700, Decimal("89.67"), ROWS_COMPUTED_AT),
             ]
         )
         _module._pool = mock_pg_pool
@@ -94,6 +169,7 @@ class TestDataCompletenessNullScore:
         assert response.status_code == 200
         by_type = {item["entity_type"]: item["completeness_pct"] for item in response.json()["items"]}
         assert by_type == {"artists": None, "releases": 89.67}
+        assert response.json()["computed_at"] == "2026-12-14T16:47:19Z"
 
 
 class TestComputationStatusEndpoint:
@@ -169,17 +245,44 @@ class TestTopArtistsCacheIntegration:
         mock_cache.set.assert_not_called()
 
 
+def _seed_rows(mock_pg_pool: AsyncMock, url: str) -> None:
+    """Give the two free-text endpoints a row, since an empty answer is deliberately not cached."""
+    cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
+    if "genre-trends" in url:
+        cursor.fetchall = AsyncMock(return_value=[("Rock", 1990, 5)])
+    elif "cotags" in url:
+        cursor.fetchall = AsyncMock(return_value=[("Disco", 7, 1, ROWS_COMPUTED_AT)])
+
+
 class TestGenreTrendsCacheIntegration:
     def test_cache_miss_queries_pg_and_stores(
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
     ) -> None:
         mock_cache.get.return_value = None
+        _seed_rows(mock_pg_pool, "genre-trends")
         response = test_client_with_cache.get("/api/insights/genre-trends?genre=Rock")
         assert response.status_code == 200
         mock_cache.get.assert_called_once_with("insights:genre-trends:Rock", TEST_CACHE_GENERATION)
         mock_cache.set.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "url",
+        ["/api/insights/genre-trends?genre=Nope", "/api/insights/style-atlas/cotags?style=Nope"],
+    )
+    def test_unknown_free_text_key_is_not_cached(
+        self,
+        test_client_with_cache: TestClient,
+        mock_cache: AsyncMock,
+        url: str,
+    ) -> None:
+        """An unknown genre/style answers empty and must not mint a day-long key in the shared Valkey."""
+        mock_cache.get.return_value = None
+        response = test_client_with_cache.get(url)
+        assert response.status_code == 200
+        mock_cache.set.assert_not_called()
 
     def test_cache_hit_returns_cached_data(
         self,
@@ -408,6 +511,7 @@ class TestReleaseRarityCacheIntegration:
                     ["vinyl"],
                     {"grooved": {"pressing_scarcity": 88.0}},
                     72.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -422,8 +526,29 @@ class TestReleaseRarityCacheIntegration:
         data = response.json()
         assert data["count"] == 1
         assert data["items"][0]["release_id"] == 1
+        assert data["computed_at"] == "2026-12-14T16:47:19Z"
         mock_cache.get.assert_called_once_with("insights:release-rarity:10", TEST_CACHE_GENERATION)
         mock_cache.set.assert_called_once()
+
+    def test_rarest_list_breaks_score_ties_by_release_id(
+        self,
+        mock_http_client: AsyncMock,
+        mock_pg_pool: AsyncMock,
+        mock_cache: AsyncMock,
+    ) -> None:
+        """Equal rounded scores must come back in a fixed order, so the top-N list is stable across cycles."""
+        import insights.insights as _module
+
+        _module._http_client = mock_http_client
+        _module._pool = mock_pg_pool
+        _module._cache = mock_cache
+        mock_cache.get.return_value = None
+
+        mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
+        TestClient(_module.app).get("/api/insights/release-rarity?limit=2")
+
+        sql = mock_cursor.execute.call_args[0][0]
+        assert "ORDER BY rarity_score DESC, release_id ASC" in sql
 
     def test_grooved_release_carries_pressing_scarcity_and_family_signals(
         self,
@@ -459,6 +584,7 @@ class TestReleaseRarityCacheIntegration:
                     ["vinyl", "shellac"],
                     {"grooved": {"pressing_scarcity": 90.0}},
                     74.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -511,6 +637,7 @@ class TestReleaseRarityCacheIntegration:
                     ["digital"],
                     {},
                     38.0,
+                    ROWS_COMPUTED_AT,
                 )
             ]
         )
@@ -558,7 +685,7 @@ class TestThisMonthCacheWithData:
 
         # Return non-empty rows
         mock_cursor = mock_pg_pool.connection.return_value.__aenter__.return_value.cursor.return_value.__aenter__.return_value
-        mock_cursor.fetchall = AsyncMock(return_value=[("100", "Album", "Artist", 1990, 25)])
+        mock_cursor.fetchall = AsyncMock(return_value=[("100", "Album", "Artist", 1990, 25, ROWS_COMPUTED_AT)])
         mock_cache.get.return_value = None
 
         from insights.insights import app
@@ -568,6 +695,7 @@ class TestThisMonthCacheWithData:
         assert response.status_code == 200
         data = response.json()
         assert data["count"] == 1
+        assert data["computed_at"] == "2026-12-14T16:47:19Z"
         # Non-empty results SHOULD be cached
         mock_cache.set.assert_called_once()
 
@@ -617,6 +745,8 @@ class TestLifespan:
         mock_health_srv.stop = MagicMock()
 
         mock_cache = MagicMock()
+        mock_cache.invalidate_all = AsyncMock(return_value=True)
+        mock_cache.aclose = AsyncMock()
 
         mock_config = MagicMock()
         mock_config.postgres_host = "localhost:5432"
@@ -649,9 +779,12 @@ class TestLifespan:
                 mock_health_srv.start_background.assert_called_once()
                 mock_pool.initialize.assert_awaited_once()
                 assert _module._cache is mock_cache
+                # A bump owed by a previous process is not lost: startup advances the generation.
+                mock_cache.invalidate_all.assert_awaited_once_with()
                 mock_setup_logging.assert_called_once_with("analytics-engine", log_file=Path("/logs/analytics-engine.log"))
 
             # Verify shutdown
+            mock_cache.aclose.assert_awaited_once_with()
             mock_health_srv.stop.assert_called_once()
             mock_pool.close.assert_awaited_once()
 
@@ -1203,10 +1336,12 @@ class TestCacheGenerationThreading:
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
         url: str,
         cache_key: str,
     ) -> None:
         mock_cache.get.return_value = None
+        _seed_rows(mock_pg_pool, url)
 
         response = test_client_with_cache.get(url)
 
@@ -1220,9 +1355,11 @@ class TestCacheGenerationThreading:
         self,
         test_client_with_cache: TestClient,
         mock_cache: AsyncMock,
+        mock_pg_pool: AsyncMock,
         url: str,
     ) -> None:
         """Ordering guard: generation() must precede get() (and therefore the DB read)."""
+        _seed_rows(mock_pg_pool, url)
         calls: list[str] = []
         mock_cache.generation = AsyncMock(side_effect=lambda: calls.append("generation") or TEST_CACHE_GENERATION)
         mock_cache.get = AsyncMock(side_effect=lambda *_a, **_k: calls.append("get"))

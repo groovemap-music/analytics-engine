@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,8 @@ if TYPE_CHECKING:
 
 
 URL = "/api/insights/style-atlas/cotags"
-HOUSE = [("Techno", 300, 1), ("Disco", 250, 2), ("Garage", 250, 3)]
+COMPUTED_AT = datetime(2026, 12, 14, 16, 47, 19, tzinfo=UTC)
+HOUSE = [("Techno", 300, 1, COMPUTED_AT), ("Disco", 250, 2, COMPUTED_AT), ("Garage", 250, 3, COMPUTED_AT)]
 
 
 def _seed(pool: MagicMock, rows: list[tuple[Any, ...]]) -> AsyncMock:
@@ -35,10 +37,12 @@ class TestPayload:
         response = test_client.get(URL, params={"style": "House"})
 
         assert response.status_code == 200
+        # The list stays bare (catalog-api's proxy forwards it as is), so each co-tag carries the
+        # time its rows were computed.
         assert response.json() == [
-            {"other": "Techno", "release_count": 300, "rank": 1},
-            {"other": "Disco", "release_count": 250, "rank": 2},
-            {"other": "Garage", "release_count": 250, "rank": 3},
+            {"other": "Techno", "release_count": 300, "rank": 1, "computed_at": "2026-12-14T16:47:19Z"},
+            {"other": "Disco", "release_count": 250, "rank": 2, "computed_at": "2026-12-14T16:47:19Z"},
+            {"other": "Garage", "release_count": 250, "rank": 3, "computed_at": "2026-12-14T16:47:19Z"},
         ]
 
     def test_the_query_is_bounded_to_the_style_asked_about_and_ordered_by_rank(self, test_client: TestClient, mock_pg_pool: MagicMock) -> None:
@@ -131,12 +135,13 @@ class TestCache:
         assert response.json() == []
         mock_pg_pool.connection.assert_not_called()
 
-    def test_an_unknown_style_is_cached_too(self, test_client_with_cache: TestClient, mock_cache: AsyncMock, mock_pg_pool: MagicMock) -> None:
+    def test_an_unknown_style_is_not_cached(self, test_client_with_cache: TestClient, mock_cache: AsyncMock, mock_pg_pool: MagicMock) -> None:
         _seed(mock_pg_pool, [])
 
         test_client_with_cache.get(URL, params={"style": "No Such Style"})
 
-        assert mock_cache.set.call_args.args[1] == []
+        # Free text from the caller: an empty answer must not mint a key in the shared Valkey.
+        mock_cache.set.assert_not_called()
 
     def test_a_recompute_retires_the_cached_list(self, test_client: TestClient, mock_pg_pool: MagicMock) -> None:
         """A real InsightsCache over a fake Valkey: the list round-trips, and a new generation makes the next read miss."""

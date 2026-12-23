@@ -1,11 +1,10 @@
 """Tests for the activity-summary computation, its storage, and its read endpoint.
 
-One of these tests is a note rather than a check on behaviour:
-:func:`test_the_summary_table_is_a_database_schema_follow_on` records where
+:func:`test_the_summary_table_is_declared_by_database_schema` records where
 ``insights.activity_summary`` is declared. This repository contains no DDL — every
-``insights.*`` table is created by ``database-schema``'s ``_INSIGHTS_STATEMENTS`` — so the
-computation below is written against a table that repository must add, and the test fails
-if anyone resolves that by introducing a ``CREATE TABLE`` here.
+``insights.*`` table is created by ``database-schema``'s ``create_postgres_schema`` — so the
+test fails if the pinned schema stops declaring the table, or if anyone introduces a
+``CREATE TABLE`` here instead.
 """
 
 from __future__ import annotations
@@ -311,15 +310,20 @@ async def test_a_failed_run_is_logged_and_re_raised(mock_pg_pool: MagicMock) -> 
 # ── The read endpoint ───────────────────────────────────────────────────────
 
 
-def _summary_row(summary_date: date = date(2026, 9, 10), dimension: str = EVENT_TYPE_DIMENSION) -> tuple[Any, ...]:
-    return (summary_date, dimension, "recommendation.shown", 42, 7, None)
+SUMMARY_COMPUTED_AT = datetime(2026, 9, 10, 4, 0, tzinfo=UTC)
+
+
+def _summary_row(
+    summary_date: date = date(2026, 9, 10), dimension: str = EVENT_TYPE_DIMENSION, computed_at: datetime = SUMMARY_COMPUTED_AT
+) -> tuple[Any, ...]:
+    return (summary_date, dimension, "recommendation.shown", 42, 7, None, computed_at)
 
 
 def test_the_endpoint_returns_the_stored_rows(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
     """The endpoint serves the summary; it does not recompute it."""
     mock_pg_pool.connection().cursor().fetchall.return_value = [
-        _summary_row(),
-        (date(2026, 9, 10), POLICY_ID_DIMENSION, "policy-a", 9, 4, 3),
+        _summary_row(computed_at=SUMMARY_COMPUTED_AT - timedelta(days=1)),
+        (date(2026, 9, 10), POLICY_ID_DIMENSION, "policy-a", 9, 4, 3, SUMMARY_COMPUTED_AT),
     ]
 
     response = test_client.get("/api/insights/activity-summary")
@@ -337,6 +341,14 @@ def test_the_endpoint_returns_the_stored_rows(test_client: TestClient, mock_pg_p
         "candidate_set_count": None,
     }
     assert body["items"][1]["candidate_set_count"] == 3
+    # The age of the newest row served, so a consumer can tell how old the summary is.
+    assert body["computed_at"] == "2026-09-10T04:00:00Z"
+
+
+def test_the_endpoint_returns_a_null_computed_at_with_no_rows(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
+    mock_pg_pool.connection().cursor().fetchall.return_value = []
+
+    assert test_client.get("/api/insights/activity-summary").json()["computed_at"] is None
 
 
 def test_the_endpoint_reads_only_the_summary_table(test_client: TestClient, mock_pg_pool: MagicMock) -> None:
@@ -446,27 +458,17 @@ def test_the_model_defaults_the_candidate_set_count_to_null() -> None:
 # ── Table ownership ─────────────────────────────────────────────────────────
 
 
-def test_the_summary_table_is_a_database_schema_follow_on() -> None:
-    """`insights.activity_summary` must be declared in `database-schema`, not here.
+def test_the_summary_table_is_declared_by_database_schema() -> None:
+    """`insights.activity_summary` is declared in `database-schema`, not here.
 
-    Every `insights.*` table this service reads and writes is created by that repository.
-    This one is no different, and the filed follow-on is to add it to its
-    `_INSIGHTS_STATEMENTS` alongside the seven that are already there:
-
-        CREATE TABLE IF NOT EXISTS insights.activity_summary (
-            summary_date        DATE NOT NULL,
-            dimension           TEXT NOT NULL CHECK (dimension IN ('event_type', 'policy_id')),
-            dimension_key       TEXT NOT NULL,
-            record_count        BIGINT NOT NULL,
-            subject_count       BIGINT NOT NULL,
-            candidate_set_count BIGINT,
-            computed_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (summary_date, dimension, dimension_key)
-        )
-
-    If this test ever fails because a `CREATE TABLE` appeared in this repository, the fix is
-    to move it to `database-schema` rather than to relax the test.
+    Every `insights.*` table this service reads and writes is created by that repository,
+    and the pinned `groovemap-database-schema` declares this one too. If this test ever
+    fails because a `CREATE TABLE` appeared in this repository, the fix is to move it to
+    `database-schema` rather than to relax the test.
     """
+    from groovemap_schema import postgres as schema
+
+    assert "CREATE TABLE IF NOT EXISTS " + ACTIVITY_SUMMARY_TABLE + " (" in inspect.getsource(schema)
     for module in (computations, __import__("insights.insights", fromlist=["insights"])):
         source = inspect.getsource(module)
         body = source[source.index('"""', source.index('"""') + 3) :].upper()

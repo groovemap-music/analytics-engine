@@ -55,6 +55,7 @@ dev = [
     "commitizen>=4.19.2",
     "cyclonedx-bom>=7.5.0",
     "fakeredis>=2.40.0",
+    "jsonschema>=4.26.0",
     "mypy>=2.4.0",
     "pip-audit>=2.10.1",
     "pip-licenses>=5.5.5",
