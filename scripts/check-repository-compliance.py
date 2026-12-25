@@ -1,12 +1,12 @@
 """Validate repository identity, documentation, and automation policy."""
 
 import re
+import runpy
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-CI_AUTOMATION_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 DATABASE_SCHEMA_REVISION = "c3a76c9971e7c781d028ba4b488e0073793e755d"
 
@@ -17,6 +17,16 @@ def workflow_jobs(text: str) -> set[str]:
     return set(re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\s*$", jobs))
 
 
+# The automation pin is checked for shape only ('@<40 lowercase hex> # vX.Y.Z'), so a Dependabot bump to a newer
+# release does not break this check. That the SHA is the release its tag names is verify_automation_pin.py's job.
+verifier = runpy.run_path(str(ROOT / "scripts/verify_automation_pin.py"))
+for workflow_file, expected_workflow in (("ci.yml", "reusable-ci.yml"), ("release.yml", "reusable-release.yml")):
+    try:
+        file_pins = verifier["parse_workflow"](workflow_file, (ROOT / ".github/workflows" / workflow_file).read_text())
+    except verifier["PinError"] as error:
+        raise AssertionError(str(error)) from error
+    assert [workflow for workflow, _, _ in file_pins] == [expected_workflow], f"{workflow_file} must pin exactly {expected_workflow}"
+
 ci = (ROOT / ".github/workflows/ci.yml").read_text()
 assert re.search(r"(?m)^  pull_request:\s*$", ci)
 assert 'cron: "0 1 * * 6"' in ci
@@ -24,16 +34,23 @@ assert 'cron: "0 4 * * 1"' in ci
 assert "github.actor" not in ci
 assert "dependabot" not in ci.lower()
 assert "fallback-command" not in ci
-assert workflow_jobs(ci) == {"required"}
-ci_target = re.search(r"groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^\s]+)", ci)
-assert ci_target is not None and ci_target.group(1) == CI_AUTOMATION_REVISION
+assert workflow_jobs(ci) == {"required", "automation-pin"}
+# The caller-owned pin check sits next to the reusable job, not inside it: a plain runner job with read-only
+# permissions, no secrets, and nothing routed through check-command or setup-command.
+pin_job = ci.split("\n  automation-pin:\n", 1)[1]
+assert "\n  required:" not in pin_job
+assert re.search(r"(?m)^    name: Automation pin$", pin_job)
+assert re.search(r"(?m)^    runs-on: ubuntu-24\.04$", pin_job)
+assert re.search(r"(?m)^    permissions:\n      contents: read\n    steps:$", pin_job)
+assert re.findall(r"(?m)^\s*(?:-\s+)?uses: (.*)$", pin_job) == [CHECKOUT_PIN]
+assert re.search(r"(?m)^          persist-credentials: false$", pin_job)
+assert re.findall(r"(?m)^        run: (.*)$", pin_job) == ["python3 -I -B scripts/verify_automation_pin.py --verify"]
+assert "secrets" not in pin_job and "setup-" not in pin_job
 assert "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}" in ci
 assert "secrets: inherit" not in ci
 
 release = (ROOT / ".github/workflows/release.yml").read_text()
 assert "attestations: write" in release
-release_target = re.search(r"groovemap-music/automation/\.github/workflows/reusable-release\.yml@([^\s]+)", release)
-assert release_target is not None and release_target.group(1) == AUTOMATION_REVISION
 assert "secrets: inherit" not in release
 assert re.findall(r"(?m)^      platforms: (.*)$", release) == ["linux/amd64,linux/arm64"]
 # The reusable workflow's native platform jobs run only setup-command and prepare-image-command
