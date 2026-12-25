@@ -17,14 +17,57 @@ def test_current_ci_and_existing_release_pass_actual_checker() -> None:
     _checker_functions()
 
 
+def test_checker_accepts_a_different_well_formed_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture_path = ROOT / ".github/workflows/ci.yml"
+    original_read = Path.read_text
+    fixture = original_read(fixture_path).replace("8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "a" * 40 + " # v9.9.9")
+
+    def read_fixture(path: Path, *args: object, **kwargs: object) -> str:
+        return fixture if path == fixture_path else original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_fixture)
+    _checker_functions()
+
+
+@pytest.mark.parametrize(
+    ("old", "replacement"),
+    [
+        ("  automation-pin:\n", "  automation-pin-renamed:\n"),
+        ("    name: Automation pin\n", "    name: Pin\n"),
+        ("    permissions:\n      contents: read\n    steps:", "    permissions:\n      contents: write\n    steps:"),
+        ("          persist-credentials: false\n", ""),
+        ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", "actions/checkout@v7"),
+        ("python3 -I -B scripts/verify_automation_pin.py --verify", "just check"),
+        ("    runs-on: ubuntu-24.04\n    permissions:", "    uses: ./.github/workflows/other.yml\n    permissions:"),
+    ],
+)
+def test_actual_checker_requires_the_caller_owned_automation_pin_job(monkeypatch: pytest.MonkeyPatch, old: str, replacement: str) -> None:
+    fixture_path = ROOT / ".github/workflows/ci.yml"
+    original_read = Path.read_text
+    original = original_read(fixture_path)
+    assert old in original
+    fixture = original.replace(old, replacement)
+
+    def read_fixture(path: Path, *args: object, **kwargs: object) -> str:
+        return fixture if path == fixture_path else original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_fixture)
+    with pytest.raises(AssertionError):
+        _checker_functions()
+
+
 @pytest.mark.parametrize(
     ("workflow", "old", "replacement"),
     [
-        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"),
-        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5", "a" * 40),
+        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"),
+        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8E00573C94EAC5E4F9A5CAD6B989B51F6572FDE5 # v0.1.0"),
+        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde # v0.1.0"),
+        ("ci.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # 0.1.0"),
         ("ci.yml", "groovemap-music/automation/", "foreign/automation/"),
-        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5", "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"),
-        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5", "a" * 40),
+        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"),
+        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8E00573C94EAC5E4F9A5CAD6B989B51F6572FDE5 # v0.1.0"),
+        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde # v0.1.0"),
+        ("release.yml", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0", "8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # 0.1.0"),
         ("release.yml", "      platforms: linux/amd64,linux/arm64\n", ""),
         ("release.yml", "platforms: linux/amd64,linux/arm64", "platforms: linux/amd64"),
         ("release.yml", "just image-context", "just prepare-runtime-wheel"),

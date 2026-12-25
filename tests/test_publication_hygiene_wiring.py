@@ -37,3 +37,11 @@ def test_check_runs_hygiene_offline_against_origin_main_after_its_dependencies()
 def test_no_vendored_publication_hygiene_copy_is_tracked() -> None:
     assert not (ROOT / "scripts/publication-hygiene.py").exists()
     assert not (ROOT / "scripts/publication-hygiene.sha").exists()
+
+
+def test_hygiene_verifies_the_pinned_tag_before_fetching_or_running_automation_code() -> None:
+    body = _recipe_body(_justfile(), "hygiene")
+    verify = body.index("scripts/verify_automation_pin.py --verify")
+    assert verify < body.index("fetch --quiet")
+    assert verify < body.index('exec python3 -I -B "$script"')
+    assert 'if [[ "$verified" != "$pin" ]]' in body

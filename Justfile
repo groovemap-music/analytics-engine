@@ -119,7 +119,8 @@ hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
+    # Offline: the strictly parsed reusable-ci.yml pin names the cached script. Fetching verifies the tag first.
+    pin="$(python3 -I -B scripts/verify_automation_pin.py)" || exit 2
     if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
       echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
       exit 2
@@ -128,6 +129,12 @@ hygiene *args:
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
+        # Nothing from groovemap-music/automation is fetched or run until its '# vX.Y.Z' tag is shown to peel to the pin.
+        verified="$(python3 -I -B scripts/verify_automation_pin.py --verify)" || exit 2
+        if [[ "$verified" != "$pin" ]]; then
+          echo "ERROR the verified pin $verified is not the pin to fetch $pin" >&2
+          exit 2
+        fi
         mkdir -p "$cache"
         work="$(mktemp -d "$cache/fetch.XXXXXX")"
         trap 'rm -rf "$work"' EXIT
