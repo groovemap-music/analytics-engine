@@ -2,6 +2,53 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.12.0 (2026-12-25)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments and callers. Each item says what to do.
+
+- **The read API listens on loopback and hides its docs by default.** Outside the image, the API on port 8008 binds `127.0.0.1` unless `INSIGHTS_BIND_HOST` names an address. Set `INSIGHTS_BIND_HOST` to the address a non-container peer reaches, and keep the port on a private network: the API has no authentication. The image now sets `INSIGHTS_BIND_HOST=0.0.0.0`, so the container deployment (catalog-api's insights proxy at `http://insights:8008`) needs no change. `/docs`, `/redoc` and `/openapi.json` are off; set `INSIGHTS_API_DOCS=true` only for local work.
+- **The engine refuses to start without the insights schema.** A PostgreSQL database that answers without the `insights` tables stops startup with exit status 3 and one log line naming the missing tables. Apply database-schema's `create_postgres_schema` to the database before the first start (locally, `just dev-up` does this). A database that does not answer yet is not refused; readiness reports it.
+- **Restarts no longer re-run every computation.** Without `INSIGHTS_SCHEDULE_START`, a restart runs only the computations with no successful run in the last `INSIGHTS_SCHEDULE_HOURS`, and the next full cycle keeps the previous time of day. To run cycles at a fixed time of day, set `INSIGHTS_SCHEDULE_START` (a UTC time such as `03:00`). Deployments that run the rarity reload must set it, so that a start or restart never lands in the reload window; see [Running the rarity computation](docs/operations.md#running-the-rarity-computation).
+
+#### Other changes
+
+- New settings: `INSIGHTS_SCHEDULE_START` (cycle start time of day), `INSIGHTS_COMPUTATIONS` (the computations the scheduler runs), `INSIGHTS_RETRY_BACKOFF_S` (retry backoff for a failed computation), `INSIGHTS_DATABASE_PROBE_TIMEOUT_S` (health probe timeout) and `INSIGHTS_BIND_HOST` / `INSIGHTS_API_DOCS` above. An invalid value for `INSIGHTS_SCHEDULE_START` or `INSIGHTS_COMPUTATIONS` stops startup, and unset values keep the defaults.
+- A failed computation is re-run on its own after a backoff; `last_computation` in the health response advances only when a cycle finishes with no failures, and `failed_computations` lists the ones still failing.
+- A run whose producer returns nothing to store keeps the previous snapshot and is recorded as `kept_previous`, not `completed`. Clients that switch on the status value should accept `kept_previous`. Read endpoints return `computed_at`, the time their rows were written.
+- A read endpoint that PostgreSQL cannot serve (down, schema missing, privileges missing) returns 503 with `{"error": "Database unavailable"}` instead of a bare 500. `{"error": "Service not ready"}` is still returned, with 503, only before the database pool exists.
+- Health responses gain `database_error`. The readiness listener on port 8009 returns 503 while PostgreSQL or the `insights` schema is unavailable.
+- A rarity run that meets a page row breaking the catalog contract fails and keeps the previous snapshot, rather than writing the bad row.
+- The OpenAPI document reports the package version.
+
+### Feat
+
+- **scheduler**: choose the cycle start time and computations, and skip fresh ones on restart
+- **dev**: add just dev-up with the real schema, Valkey and a contract stub catalog
+
+### Fix
+
+- **insights**: report the package version in the OpenAPI document
+- **insights**: bind the unauthenticated read API to loopback and hide its docs by default
+- **insights**: do not cache empty answers for caller-supplied genre and style keys
+- **insights**: fail the rarity run on a page row that breaks the contract
+- **insights**: compute next month's anniversaries in the last days of a month
+- **insights**: order the rarest releases by release_id among tied scores
+- **insights**: cap limit at the rows stored and fetch spare rows for unnamed artists
+- **insights**: record a run that keeps the previous snapshot as kept_previous and date every read
+- **insights**: refuse to start against a database without the insights schema
+- **insights**: fail fast and skip the cache briefly when Valkey hangs
+- **insights**: report PostgreSQL's real state on the readiness probe and answer unservable reads with a JSON 503
+- **insights**: re-run failed computations on a backoff and report last_computation only for clean cycles
+- **insights**: retry a failed cache generation bump and bypass the cache until it succeeds
+- **insights**: advance the cache generation after each computation that changed rows
+- **packaging**: promote patched JSON runtime metadata (#39)
+- **packaging**: promote patched runtime dependency metadata
+- **security**: replace vulnerable JSON codec with patched compatibility bridge
+
 ## v0.11.1 (2026-12-07)
 
 ### Release notes
