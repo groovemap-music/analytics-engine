@@ -33,7 +33,7 @@ The outbound client identifies itself as `analytics-engine/<version>` with the c
 | `INSIGHTS_BIND_HOST` | no | Address the read API on port 8008 listens on; unset or empty is `127.0.0.1`. The image sets `0.0.0.0` for its container-network peers. The API is unauthenticated: see [Runtime interfaces](#runtime-interfaces) |
 | `INSIGHTS_API_DOCS` | no | `true`, `1`, `yes` or `on` (case-insensitive) serves `/docs`, `/redoc` and `/openapi.json`; any other value, or none, leaves them off |
 | `INSIGHTS_INTERNAL_SECRET` / `INSIGHTS_INTERNAL_SECRET_FILE` | no | Shared secret for internal catalog endpoints; the `_FILE` value takes precedence |
-| `INSIGHTS_SCHEDULE_HOURS` | no | Positive integer cycle interval; missing, invalid, zero, and negative values use `24` |
+| `INSIGHTS_SCHEDULE_HOURS` | no | Whole number of hours, `1` or more, between cycles; unset or blank uses `24`. Any other value (zero, a negative number, text, a decimal) stops startup, naming the setting and the value. Surrounding spaces are ignored |
 | `INSIGHTS_SCHEDULE_START` | no | UTC time of day (`HH` or `HH:MM`) at which cycles start, then every `INSIGHTS_SCHEDULE_HOURS` after it; unset starts the first cycle 30 s after startup. Any other value stops startup. See [Scheduling](#scheduling) |
 | `INSIGHTS_COMPUTATIONS` | no | Comma-separated computations the scheduler runs, by `insight_type` name; unset or empty runs all twelve. An unknown name stops startup. See [Scheduling](#scheduling) |
 | `INSIGHTS_DATABASE_PROBE_TIMEOUT_S` | no | Seconds a health probe waits for PostgreSQL before reporting it unavailable; defaults to `3` |

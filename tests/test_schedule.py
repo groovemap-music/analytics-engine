@@ -17,7 +17,7 @@ import pytest
 
 from insights import insights as module
 from insights.computations import COMPUTATION_NAMES
-from insights.config import InsightsConfig, parse_computations, parse_schedule_start
+from insights.config import InsightsConfig, parse_computations, parse_schedule_hours, parse_schedule_start
 
 
 if TYPE_CHECKING:
@@ -241,6 +241,41 @@ class TestEnabledComputations:
 
 
 class TestConfig:
+    def test_parse_schedule_hours(self) -> None:
+        assert parse_schedule_hours(None) == 24
+        assert parse_schedule_hours("") == 24
+        assert parse_schedule_hours("   ") == 24
+        assert parse_schedule_hours("1") == 1
+        assert parse_schedule_hours("6") == 6
+        assert parse_schedule_hours("  12  ") == 12
+        assert parse_schedule_hours("168") == 168
+        for bad in ("0", "-1", "-24", "three", "2.5", "1.0", "24h", "1e2", "+", "1 2"):
+            with pytest.raises(ValueError, match="INSIGHTS_SCHEDULE_HOURS") as info:
+                parse_schedule_hours(bad)
+            assert repr(bad.strip()) in str(info.value)
+
+    def test_from_env_refuses_a_bad_schedule_hours(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name, value in {
+            "POSTGRES_HOST": "postgres-fixture",
+            "POSTGRES_USERNAME": "fixture",
+            "POSTGRES_PASSWORD": "fixture",
+            "POSTGRES_DATABASE": "fixture",
+        }.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv("INSIGHTS_SCHEDULE_HOURS", raising=False)
+        assert InsightsConfig.from_env().schedule_hours == 24
+
+        monkeypatch.setenv("INSIGHTS_SCHEDULE_HOURS", " ")
+        assert InsightsConfig.from_env().schedule_hours == 24
+
+        monkeypatch.setenv("INSIGHTS_SCHEDULE_HOURS", " 6 ")
+        assert InsightsConfig.from_env().schedule_hours == 6
+
+        for bad in ("0", "-3", "six", "0.5"):
+            monkeypatch.setenv("INSIGHTS_SCHEDULE_HOURS", bad)
+            with pytest.raises(ValueError, match="INSIGHTS_SCHEDULE_HOURS"):
+                InsightsConfig.from_env()
+
     def test_parse_schedule_start(self) -> None:
         assert parse_schedule_start(None) is None
         assert parse_schedule_start("  ") is None

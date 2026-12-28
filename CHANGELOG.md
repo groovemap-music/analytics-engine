@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## Unreleased
+
+### Release notes
+
+#### Breaking changes
+
+- **An invalid `INSIGHTS_SCHEDULE_HOURS` stops startup.** Before, zero, a negative number, text or a decimal (`0`, `-3`, `six`, `2.5`) was silently replaced by `24`, so a typo changed the cycle without a word. Now the engine exits at startup with a message such as `INSIGHTS_SCHEDULE_HOURS must be a whole number of hours, 1 or more, got '2.5'`. What to do: set it to a whole number of hours (for example `6`), or unset it or leave it blank for the 24-hour default. Check the logs for the message if the engine does not come up after a deploy. Unset, blank and values with surrounding spaces behave as before.
+
+### Feat
+
+- Refuse an invalid `INSIGHTS_SCHEDULE_HOURS` at startup, following the same rule as `INSIGHTS_SCHEDULE_START`.
+
 ## v0.12.0 (2026-12-25)
 
 ### Release notes

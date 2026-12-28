@@ -16,6 +16,21 @@ from insights.computations import COMPUTATION_NAMES
 LEGACY_KEY_MODES = ("off", "read", "migrate")
 
 
+def parse_schedule_hours(value: str | None) -> int:
+    """Parse ``INSIGHTS_SCHEDULE_HOURS``, the whole number of hours between cycles (1 or more).
+
+    Unset or blank means 24. Anything else that is not a whole number of 1 or more (zero, a
+    negative number, text, a decimal) is refused rather than replaced by 24, because a typo would
+    otherwise change the schedule without a word.
+    """
+    text = (value or "").strip()
+    if not text:
+        return 24
+    if not (text.isascii() and text.isdigit()) or int(text) < 1:
+        raise ValueError(f"INSIGHTS_SCHEDULE_HOURS must be a whole number of hours, 1 or more, got {text!r}")
+    return int(text)
+
+
 def parse_schedule_start(value: str | None) -> int | None:
     """Parse ``INSIGHTS_SCHEDULE_START`` (``H``, ``HH`` or ``HH:MM``, UTC) into minutes after midnight.
 
@@ -94,11 +109,7 @@ class InsightsConfig:
         if missing_vars:
             raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
 
-        try:
-            schedule_hours = int(getenv("INSIGHTS_SCHEDULE_HOURS", "24"))
-            schedule_hours = schedule_hours if schedule_hours >= 1 else 24
-        except ValueError:
-            schedule_hours = 24
+        schedule_hours = parse_schedule_hours(getenv("INSIGHTS_SCHEDULE_HOURS"))
         try:
             parsed = sorted({int(year.strip()) for year in getenv("INSIGHTS_MILESTONE_YEARS", "25,30,40,50,75,100").split(",") if year.strip()})
             milestone_years = tuple(parsed) if parsed else (25, 30, 40, 50, 75, 100)
