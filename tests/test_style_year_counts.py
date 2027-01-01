@@ -330,6 +330,7 @@ class TestTheSchedulerSequence:
             return run
 
         names = [
+            "activity_summary",
             "artist_centrality",
             "genre_trends",
             "style_year_counts",
@@ -341,7 +342,6 @@ class TestTheSchedulerSequence:
             "data_completeness",
             "community_enrichment",
             "rarity",
-            "activity_summary",
         ]
         with (
             patch.object(computations, "compute_and_store_artist_centrality", new=record("artist_centrality")),

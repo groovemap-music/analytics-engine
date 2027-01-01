@@ -8,6 +8,7 @@ API endpoints.
 
 import asyncio
 import contextlib
+import functools
 import os
 import sys
 import threading
@@ -49,6 +50,7 @@ from insights.computations import (
     KEPT_PREVIOUS,
     LABEL_LONGEVITY_STORED,
     TOP_ARTISTS_STORED,
+    computation_lock,
     endpoint_timeout,
     mark_interrupted_runs,
     run_all_computations,
@@ -339,7 +341,22 @@ _SUCCEEDED_STATUSES: tuple[str, ...] = ("completed", KEPT_PREVIOUS)
 _LAST_SUCCESS_SQL = (
     "SELECT insight_type, MAX(started_at) FROM insights.computation_log WHERE status = ANY(%s) AND insight_type = ANY(%s) GROUP BY insight_type"
 )
+_LAST_COMPLETION_SQL = (
+    "SELECT insight_type, MAX(completed_at) FROM insights.computation_log WHERE status = ANY(%s) AND insight_type = ANY(%s) GROUP BY insight_type"
+)
+# While anything is failing or owed, the scheduler checks the log this often for a run made elsewhere.
+SETTLE_POLL_S = 300.0
+_HISTORY_SQL = "SELECT EXISTS (SELECT 1 FROM insights.computation_log WHERE insight_type = ANY(%s))"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# With a start time, a restart still finishes the hour-long rarity walk the missed cycle owed only if it
+# comes this soon after that cycle's start. The start time is chosen so the walk and a catalog reload never
+# meet (see docs/operations.md), and the walk takes up to 1.5 hours: three hours after the start it is
+# still night, the run ends before the working day, and a deploy that lands later waits for the next
+# start instead of beginning 1.5 hours of heavy reads in the daytime.
+RARITY_RESTART_WINDOW = timedelta(hours=3)
+# Quick computations that failed are retried this many times, on the backoff, before the rarity
+# walk starts anyway. Beyond it a catalog-api that stays down would hold rarity back for the interval.
+QUICK_RETRY_LIMIT = 3
 
 
 def _now() -> datetime:
@@ -379,6 +396,43 @@ def plan_restart(
     return due, min(min(fresh) + interval, now + interval)
 
 
+def plan_scheduled_restart(
+    now: datetime,
+    interval: timedelta,
+    start_minute: int,
+    enabled: Sequence[str],
+    last_success: Mapping[str, datetime],
+    *,
+    has_history: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What a restart owes under ``INSIGHTS_SCHEDULE_START``: ``(owed, run_now)``.
+
+    ``owed`` is every enabled computation with no successful run started since the latest scheduled
+    cycle began: interrupted, failed, never started because the crash came before its turn, or last
+    run by an earlier cycle. ``run_now`` is the part of it to run at once, in run order. It leaves
+    out ``release_rarity`` when ``now`` is more than ``RARITY_RESTART_WINDOW`` after that cycle's start.
+
+    With no history at all (``has_history`` False: nothing in ``insights.computation_log`` for an
+    enabled computation, a fresh install) nothing is owed: the first cycle runs at the next start time,
+    as it always did, rather than a first start running everything at whatever hour it happens.
+    """
+    if not has_history:
+        return (), ()
+    cycle_start = next_scheduled_start(now, start_minute, interval) - interval
+    owed = tuple(name for name in enabled if not (name in last_success and last_success[name] >= cycle_start))
+    rarity_in_time = now - cycle_start <= RARITY_RESTART_WINDOW
+    return owed, tuple(name for name in owed if name != "release_rarity" or rarity_in_time)
+
+
+async def _read_has_history(pool: Any, names: Sequence[str]) -> bool:
+    """Whether ``insights.computation_log`` holds any run of ``names``, whatever its status."""
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        cursor = cast("Any", cursor)
+        await cursor.execute(_HISTORY_SQL, (list(names),))
+        row = await cursor.fetchone()
+    return bool(row and row[0])
+
+
 async def _read_last_successes(pool: Any, names: Sequence[str]) -> dict[str, datetime]:
     """When each of ``names`` last started a run that succeeded, from ``insights.computation_log``."""
     async with pool.connection() as conn, conn.cursor() as cursor:
@@ -388,8 +442,62 @@ async def _read_last_successes(pool: Any, names: Sequence[str]) -> dict[str, dat
     return {row[0]: row[1] for row in rows if row[1] is not None}
 
 
+async def _names_succeeded_since(pool: Any, names: Collection[str], since: datetime) -> set[str]:
+    """The ``names`` with a successful run that finished at or after ``since``, whoever ran it.
+
+    ``insights.computation_log`` is the truth about what ran: an operator's ``analytics-engine
+    run-now`` in another process writes to it, and this process's own lists of what is failing or
+    owed know nothing of it. A run that started before ``since`` but finished after it (one the
+    scheduler found busy, running elsewhere) counts. An unreadable log settles nothing.
+    """
+    if not names:
+        return set()
+    try:
+        async with pool.connection() as conn, conn.cursor() as cursor:
+            cursor = cast("Any", cursor)
+            await cursor.execute(_LAST_COMPLETION_SQL, (list(_SUCCEEDED_STATUSES), sorted(names)))
+            rows = await cursor.fetchall()
+    except Exception as error:
+        logger.warning("⚠️ Scheduler: could not read the computation log", error=describe_exception(error))
+        return set()
+    return {row[0] for row in rows if row[1] is not None and row[1] >= since}
+
+
+async def _forget_settled(pool: Any, since: datetime) -> None:
+    """Drop from health's failed list what has succeeded since ``since`` (for instance by ``run-now``)."""
+    global _failed_computations, _last_computation
+    if not _failed_computations:
+        return
+    settled = await _names_succeeded_since(pool, _failed_computations, since)
+    if not settled:
+        return
+    _failed_computations = sorted(set(_failed_computations) - settled)
+    logger.info("✅ Scheduler: computations found succeeded elsewhere", computations=sorted(settled))
+    if not _failed_computations:
+        _last_computation = _now()
+
+
+async def _wait_for(pool: Any, when: datetime, since: datetime) -> None:
+    """Sleep until ``when``; while anything is failing or owed, look in the log now and then for a run made elsewhere."""
+    while _failed_computations and (when - _now()).total_seconds() > SETTLE_POLL_S:
+        await asyncio.sleep(SETTLE_POLL_S)
+        await _forget_settled(pool, since)
+    await _sleep_until(when)
+
+
 async def _sleep_until(when: datetime) -> None:
     await asyncio.sleep(max(0.0, (when - _now()).total_seconds()))
+
+
+def _record_outcome(name: str, error: str | None) -> None:
+    """Keep health's failed list current as each computation finishes, not after the whole pass."""
+    global _failed_computations
+    current = set(_failed_computations)
+    if error is None:
+        current.discard(name)
+    else:
+        current.add(name)
+    _failed_computations = sorted(current)
 
 
 async def _run_cycle(
@@ -399,36 +507,65 @@ async def _run_cycle(
     retry_until: datetime,
     milestone_years: list[int] | None,
     cache: InsightsCache | None,
+    owed: Collection[str] = (),
+    since: datetime | None = None,
 ) -> None:
     """Run ``names``, re-running the ones that fail on a backoff until ``retry_until``.
 
     Only the failed ones are re-run, and ``last_computation`` advances only once nothing has failed.
+    A slow computation (rarity) waits while a quick one is failing, for up to ``QUICK_RETRY_LIMIT``
+    retries, so a short catalog-api outage does not hold the quick results behind it. ``owed`` names
+    computations not in this run that still have no success; they stay in health's failed list.
+
+    Before each retry the log is read: a computation that has succeeded since ``since`` (default:
+    now, the cycle's start), whether run elsewhere by ``run-now`` or finished while this cycle found
+    it busy, is not run again and leaves the failed and owed lists.
     """
     global _last_computation, _failed_computations
     initial: frozenset[str] | None = None if set(names) == set(COMPUTATION_NAMES) else frozenset(names)  # None = run everything
     pending: Collection[str] | None = initial
     attempt = 0
+    quick_retries = 0
+    since = since or _now()
+    remaining_owed = set(owed)
+    guard = functools.partial(computation_lock, pool)
     while True:
         errors: dict[str, str] = {}
+        deferred: list[str] = []
         try:
             logger.info("🔄 Scheduler: starting insight computations...", attempt=attempt + 1, only=sorted(pending) if pending is not None else None)
             # The cache generation advances inside, after each computation that changed rows,
             # so a finished computation's results are served without waiting for the cycle.
-            await run_all_computations(client, pool, milestone_years=milestone_years, cache=cache, only=pending, errors=errors)
+            await run_all_computations(
+                client,
+                pool,
+                milestone_years=milestone_years,
+                cache=cache,
+                only=pending,
+                errors=errors,
+                on_outcome=_record_outcome,
+                defer_slow=quick_retries < QUICK_RETRY_LIMIT,
+                deferred=deferred,
+                guard=guard,
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("❌ Scheduler: computation cycle failed")
             errors = dict.fromkeys(pending, "cycle failed") if pending is not None else {"*": "cycle failed"}
+            deferred = []
 
-        if not errors:
-            _failed_computations = []
-            _last_computation = _now()
+        if not errors and not deferred:
+            _failed_computations = sorted(remaining_owed)
+            if not remaining_owed:
+                _last_computation = _now()
             logger.info("✅ Scheduler: computations complete")
             return
 
-        pending = set(errors) if "*" not in errors else initial
-        _failed_computations = sorted(errors)
+        if errors and deferred:
+            quick_retries += 1
+        pending = (set(errors) | set(deferred)) if "*" not in errors else initial
+        _failed_computations = sorted({*errors, *deferred, *remaining_owed} - {"*"})
         backoff = min(RETRY_BACKOFF_BASE_S * 2**attempt, RETRY_BACKOFF_MAX_S)
         attempt += 1
         remaining = (retry_until - _now()).total_seconds()
@@ -437,6 +574,20 @@ async def _run_cycle(
             return
         logger.warning("⚠️ Scheduler: re-running failed computations after backoff", failed=_failed_computations, retry_in_s=backoff)
         await asyncio.sleep(backoff)
+
+        current = set(names) if pending is None else set(pending)
+        settled = await _names_succeeded_since(pool, current | remaining_owed, since)
+        if settled:
+            logger.info("✅ Scheduler: computations found succeeded elsewhere; not running them again", computations=sorted(settled))
+            remaining_owed -= settled
+            current -= settled
+            _failed_computations = sorted(set(_failed_computations) - settled)
+            if not current:
+                if not remaining_owed:
+                    _failed_computations = []
+                    _last_computation = _now()
+                return
+            pending = None if current == set(COMPUTATION_NAMES) else current
 
 
 async def _scheduler_loop(
@@ -452,19 +603,41 @@ async def _scheduler_loop(
     """Run the enabled insight computations on a recurring schedule.
 
     With ``start_minute`` (``INSIGHTS_SCHEDULE_START``), cycles start only at that time of day UTC
-    and every interval after it (see :func:`next_scheduled_start`); a restart runs nothing before
-    the next start. Without it, the first cycle starts shortly after startup, but runs only the
+    and every interval after it (see :func:`next_scheduled_start`); a restart finishes what the last
+    cycle owed and then waits for the next start (see :func:`plan_scheduled_restart`). Without it, the first cycle starts shortly after startup, but runs only the
     computations with no successful run in the last interval, and the following cycles keep the
     previous process's time of day (see :func:`plan_restart`).
 
     A computation that fails (catalog-api not up yet, a restart mid-cycle) is re-run on a short
     backoff inside the interval instead of waiting a whole interval for the next cycle.
     """
+    global _failed_computations
     interval = timedelta(hours=interval_hours)
     enabled = tuple(name for name in COMPUTATION_NAMES if name in set(computations))
 
     if start_minute is not None:
-        next_start = next_scheduled_start(_now(), start_minute, interval)
+        now = _now()
+        next_start = next_scheduled_start(now, start_minute, interval)
+        try:
+            last_success = await _read_last_successes(pool, enabled)
+            has_history = await _read_has_history(pool, enabled)
+        except Exception as error:
+            # Without the log nothing can be said to be owed: wait for the start time, as before.
+            logger.warning("⚠️ Scheduler: could not read the last runs; waiting for the next start time", error=describe_exception(error))
+            last_success, has_history = {}, False
+        cycle_started = next_start - interval  # the missed cycle's start: a run since then settles what it owed
+        owed, due = plan_scheduled_restart(now, interval, start_minute, enabled, last_success, has_history=has_history)
+        _failed_computations = list(owed)
+        if "release_rarity" in owed and "release_rarity" not in due:
+            logger.warning(
+                "⚠️ Scheduler: release_rarity is owed from the last cycle but this restart is too long after its start to begin the walk; "
+                "it runs at the next start time, or now with: analytics-engine run-now release_rarity",
+                next_cycle_at=next_start.isoformat(),
+            )
+        if due:
+            logger.info("↩️ Scheduler: finishing what the last scheduled cycle owed", computations=list(due), next_cycle_at=next_start.isoformat())
+            await asyncio.sleep(SCHEDULER_STARTUP_DELAY_S)
+            await _run_cycle(client, pool, due, next_start, milestone_years, cache, owed=set(owed) - set(due), since=cycle_started)
     else:
         await asyncio.sleep(SCHEDULER_STARTUP_DELAY_S)
         now = _now()
@@ -476,20 +649,23 @@ async def _scheduler_loop(
             last_success = {}
         due, resume_at = plan_restart(now, interval, enabled, last_success)
         next_start = resume_at or now + interval
+        _failed_computations = list(due)
         if len(due) < len(enabled):
             logger.info(
                 "⏭️ Scheduler: skipping computations that succeeded within the interval",
                 skipped=[name for name in enabled if name not in due],
                 next_cycle_at=next_start.isoformat(),
             )
+        cycle_started = now
         if due:
-            await _run_cycle(client, pool, due, next_start, milestone_years, cache)
+            await _run_cycle(client, pool, due, next_start, milestone_years, cache, since=cycle_started)
 
     while True:
         logger.info("⏰ Scheduler: next cycle scheduled", at=next_start.isoformat())
-        await _sleep_until(next_start)
+        await _wait_for(pool, next_start, cycle_started)
         following = next_start + interval
-        await _run_cycle(client, pool, enabled, following, milestone_years, cache)
+        cycle_started = _now()
+        await _run_cycle(client, pool, enabled, following, milestone_years, cache, since=cycle_started)
         if start_minute is not None and following <= _now():
             # The cycle outlasted the interval: wait for the next chosen start rather than start off-schedule.
             following = next_scheduled_start(_now(), start_minute, interval)

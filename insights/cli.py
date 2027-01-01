@@ -6,6 +6,7 @@ replace the image ENTRYPOINT, so the jobs are reachable as subcommands of it::
     analytics-engine                                # start the insights server (unchanged)
     analytics-engine similar-artists [args...]      # same as analytics-engine-similar-artists
     analytics-engine embeddings                     # same as analytics-engine-embeddings
+    analytics-engine run-now (--all | NAME ...)     # run computations now, beside a running engine
 
 Heavy imports (uvicorn, numpy, the database stack) happen inside the chosen branch, so usage
 and ``--help`` stay cheap and never start the server.
@@ -16,11 +17,12 @@ from typing import NoReturn
 
 
 USAGE = """\
-usage: analytics-engine [similar-artists|embeddings] [args...]
+usage: analytics-engine [similar-artists|embeddings|run-now] [args...]
 
   (no arguments)          start the insights server
   similar-artists [args]  run the exact similar-artist job (see analytics-engine-similar-artists --help)
   embeddings              run one monthly embedding load
+  run-now (--all | NAME ...)  run the named computations at once (see analytics-engine run-now --help)
 """
 
 EXIT_USAGE = 2
@@ -49,6 +51,10 @@ def main(argv: list[str] | None = None) -> None:
         from insights.similar_artists_job import main as similar_artists  # noqa: PLC0415
 
         similar_artists(rest)  # NoReturn: prints the status line and exits with its code
+    if command == "run-now":
+        from insights.run_now import main as run_now  # noqa: PLC0415
+
+        run_now(rest)  # NoReturn: prints a line per computation and exits with its code
     if command == "embeddings":
         if rest:
             _usage(error="embeddings takes no arguments (it is configured through the environment)")

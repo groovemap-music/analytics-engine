@@ -9,6 +9,9 @@ All notable changes to this project will be documented here by Commitizen.
 #### Breaking changes
 
 - **An invalid `INSIGHTS_SCHEDULE_HOURS` stops startup.** Before, zero, a negative number, text or a decimal (`0`, `-3`, `six`, `2.5`) was silently replaced by `24`, so a typo changed the cycle without a word. Now the engine exits at startup with a message such as `INSIGHTS_SCHEDULE_HOURS must be a whole number of hours, 1 or more, got '2.5'`. What to do: set it to a whole number of hours (for example `6`), or unset it or leave it blank for the 24-hour default. Check the logs for the message if the engine does not come up after a deploy. Unset, blank and values with surrounding spaces behave as before.
+- **A restart with `INSIGHTS_SCHEDULE_START` now runs what the last cycle owed, at once.** Before, it ran nothing until the next start time, so a run cut short by a deploy or crash left its remaining computations a day behind while health stayed green. Now, 30 seconds after startup, it runs every computation without a successful run since the last scheduled start (interrupted, failed, never started, or last run by an earlier cycle). A deploy at midday can therefore start the quick computations right away; plan deploys accordingly. `release_rarity` (1 to 1.5 hours of heavy reads) is included only when the restart is within 3 hours of that start (`RARITY_RESTART_WINDOW`); later it is logged, listed in `failed_computations`, and left for the next start time or `analytics-engine run-now release_rarity`. A fresh install (nothing yet in `insights.computation_log`) is unchanged: it waits for the first start time.
+- **The cycle order changed.** `activity_summary` runs first (it does not use catalog-api) and `release_rarity` last. A quick computation that fails is retried, up to three times on the backoff, before the rarity walk starts.
+- **`failed_computations` in the health response now also lists owed computations**, those with no success since the last scheduled cycle (or, without a start time, none within the interval, including right after a first start until they have run), and a failure appears as it happens, not when the pass ends. The health `status` and the HTTP code do not depend on it: a non-empty list does not make the health check fail. `last_computation` advances only when nothing is failing or owed.
 
 ### Fix
 
@@ -18,6 +21,8 @@ All notable changes to this project will be documented here by Commitizen.
 ### Feat
 
 - Refuse an invalid `INSIGHTS_SCHEDULE_HOURS` at startup, following the same rule as `INSIGHTS_SCHEDULE_START`.
+- `analytics-engine run-now (--all | NAME ...)` runs computations at once, beside the running engine, under a per-computation database lock shared with the scheduler (a busy computation is reported and exits 1). For a consent revocation: `analytics-engine run-now activity_summary`. The engine reads `insights.computation_log`, so a run made this way leaves `failed_computations` and is not retried. Exit 3 means the computations ran but the cache could not be told.
+- A restart no longer marks a `running` row `interrupted` while its computation's lock is held (a `run-now` in another container).
 
 ## v0.12.0 (2026-12-25)
 

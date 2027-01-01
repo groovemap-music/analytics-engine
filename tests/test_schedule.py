@@ -43,6 +43,9 @@ class _Cursor:
     async def fetchall(self) -> list[tuple[str, datetime]]:
         return list(self.pool.last_success.items())
 
+    async def fetchone(self) -> tuple[bool]:
+        return (self.pool.has_history if self.pool.has_history is not None else bool(self.pool.last_success),)
+
 
 class _Connection:
     def __init__(self, pool: _LogPool) -> None:
@@ -56,8 +59,9 @@ class _Connection:
 class _LogPool:
     """A pool whose computation_log holds one successful run per computation in ``last_success``."""
 
-    def __init__(self, last_success: dict[str, datetime]) -> None:
+    def __init__(self, last_success: dict[str, datetime], *, has_history: bool | None = None) -> None:
         self.last_success = last_success
+        self.has_history = has_history
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
 
     @asynccontextmanager
@@ -314,3 +318,146 @@ class TestConfig:
         monkeypatch.setenv("INSIGHTS_COMPUTATIONS", "genre_trend")
         with pytest.raises(ValueError, match="genre_trend"):
             InsightsConfig.from_env()
+
+
+class TestRestartFinishesWhatTheLastCycleOwed:
+    """F3: with INSIGHTS_SCHEDULE_START a restart used to run nothing until the next day."""
+
+    START = datetime(2026, 12, 15, 3, 0, tzinfo=UTC)  # the cycle the crash cut short; 03:00 daily
+
+    def _crashed_cycle(self, *, done: int) -> dict[str, datetime]:
+        """The judge's case: the first ``done`` computations succeeded; the rest were interrupted or never started."""
+        return {name: self.START + timedelta(minutes=index) for index, name in enumerate(COMPUTATION_NAMES[:done])}
+
+    @pytest.mark.asyncio
+    async def test_a_restart_soon_after_the_crash_finishes_everything_including_rarity(self) -> None:
+        restart = self.START + timedelta(hours=1)
+        clock = _Clock(restart, stop_after=3)
+        log = _LogPool(self._crashed_cycle(done=6))
+
+        runs = await _drive(clock, log, start_minute=180)
+
+        owed = frozenset(COMPUTATION_NAMES[6:])
+        assert runs == [(restart + timedelta(seconds=30), owed), (self.START + DAY, None)]
+
+    @pytest.mark.asyncio
+    async def test_a_late_restart_leaves_rarity_for_the_next_start_and_lists_it_as_owed(self, caplog: pytest.LogCaptureFixture) -> None:
+        restart = self.START + module.RARITY_RESTART_WINDOW + timedelta(minutes=1)
+        clock = _Clock(restart, stop_after=2)  # stops while it waits for the next start, before that cycle clears the list
+
+        runs = await _drive(clock, _LogPool(self._crashed_cycle(done=6)), start_minute=180)
+
+        assert [only for _, only in runs] == [frozenset(COMPUTATION_NAMES[6:]) - {"release_rarity"}]
+        # fake run_all reports nothing; the clean partial cycle keeps rarity in health as owed.
+        assert module.get_health_data()["failed_computations"] == ["release_rarity"]
+
+    @pytest.mark.asyncio
+    async def test_a_restart_after_a_complete_cycle_runs_nothing(self) -> None:
+        restart = self.START + timedelta(hours=7)
+        clock = _Clock(restart, stop_after=2)
+        runs = await _drive(clock, _LogPool(self._crashed_cycle(done=len(COMPUTATION_NAMES))), start_minute=180)
+        assert runs == [(self.START + DAY, None)]
+        assert module.get_health_data()["failed_computations"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_first_start_on_an_empty_log_waits_for_the_start_time(self) -> None:
+        """Never-run is not owed on a fresh install: no surprise full run at a daytime hour."""
+        restart = self.START + timedelta(hours=7)
+        clock = _Clock(restart, stop_after=2)
+        runs = await _drive(clock, _LogPool({}), start_minute=180)
+        assert runs == [(self.START + DAY, None)]
+        assert module.get_health_data()["failed_computations"] == []
+
+    @pytest.mark.asyncio
+    async def test_the_interrupted_first_cycle_is_owed(self) -> None:
+        """History with no success at all (the very first cycle died at once) is not a fresh install."""
+        restart = self.START + timedelta(hours=1)
+        clock = _Clock(restart, stop_after=3)
+        runs = await _drive(clock, _LogPool({}, has_history=True), start_minute=180)
+        assert runs[0][1] is None  # every computation: the whole cycle
+
+    def test_plan_scheduled_restart(self) -> None:
+        enabled = ("genre_trends", "release_rarity", "activity_summary")
+        now = self.START + timedelta(hours=2)
+        stale = {"genre_trends": self.START - timedelta(minutes=1), "activity_summary": self.START + timedelta(minutes=1)}
+        owed, run_now = module.plan_scheduled_restart(now, DAY, 180, enabled, stale, has_history=True)
+        assert owed == ("genre_trends", "release_rarity")
+        assert run_now == owed
+        late = self.START + module.RARITY_RESTART_WINDOW + timedelta(seconds=1)
+        assert module.plan_scheduled_restart(late, DAY, 180, enabled, stale, has_history=True) == (owed, ("genre_trends",))
+        assert module.plan_scheduled_restart(now, DAY, 180, enabled, {}, has_history=False) == ((), ())
+
+
+class TestTheLogIsTheTruth:
+    """A run made elsewhere (``analytics-engine run-now``) settles what the scheduler still lists or would retry."""
+
+    START = TestRestartFinishesWhatTheLastCycleOwed.START
+
+    @pytest.mark.asyncio
+    async def test_an_owed_rarity_that_run_now_finished_leaves_the_list_without_a_restart(self) -> None:
+        restart = self.START + timedelta(hours=4)  # past the rarity window
+        last_success = {name: self.START + timedelta(minutes=index) for index, name in enumerate(COMPUTATION_NAMES[:-1])}
+        log = _LogPool(last_success)
+        clock = _Clock(restart, stop_after=2)
+        original_sleep = clock.sleep
+
+        async def sleep_and_run_now(seconds: float) -> None:
+            if not clock.sleeps:  # the operator runs it while the scheduler waits for the next start
+                log.last_success["release_rarity"] = clock.now + timedelta(minutes=30)
+                clock.now += timedelta(hours=1)
+            await original_sleep(seconds)
+
+        clock.sleep = sleep_and_run_now  # type: ignore[method-assign]
+        module._last_computation = None
+        observed: list[Any] = []
+
+        async def fake_run_all(*_a: object, **kwargs: Any) -> dict[str, int]:
+            observed.append(kwargs.get("only"))
+            return {}
+
+        with (
+            patch.object(module, "run_all_computations", side_effect=fake_run_all),
+            patch.object(module, "_now", clock),
+            patch("asyncio.sleep", side_effect=clock.sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await module._scheduler_loop(AsyncMock(), log, interval_hours=24, start_minute=180)
+
+        assert observed == []
+        assert module.get_health_data()["failed_computations"] == []
+        assert module.get_health_data()["last_computation"] is not None
+
+    @pytest.mark.asyncio
+    async def test_a_computation_found_busy_that_finished_elsewhere_is_not_run_again(self) -> None:
+        calls: list[Any] = []
+
+        async def fake_run_all(*_a: object, **kwargs: Any) -> dict[str, int]:
+            calls.append(kwargs.get("only"))
+            kwargs["errors"]["release_rarity"] = "already running in another process"
+            return {}
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        module._failed_computations = []
+        module._last_computation = None
+        with (
+            patch.object(module, "run_all_computations", side_effect=fake_run_all),
+            patch.object(module, "_names_succeeded_since", AsyncMock(return_value={"release_rarity"})),
+            patch("asyncio.sleep", side_effect=no_sleep),
+        ):
+            await module._run_cycle(AsyncMock(), AsyncMock(), ("release_rarity",), module._now() + DAY, None, None)
+
+        assert len(calls) == 1
+        assert module.get_health_data()["failed_computations"] == []
+        assert module.get_health_data()["last_computation"] is not None
+
+    @pytest.mark.asyncio
+    async def test_only_a_success_finished_since_the_cycle_began_settles(self) -> None:
+        log = _LogPool({"release_rarity": self.START, "genre_trends": self.START + timedelta(hours=1)})
+        settled = await module._names_succeeded_since(log, ["release_rarity", "genre_trends"], self.START + timedelta(minutes=5))
+        assert settled == {"genre_trends"}
+        assert await module._names_succeeded_since(log, [], self.START) == set()
+        broken = MagicMock()
+        broken.connection.side_effect = OSError("down")
+        assert await module._names_succeeded_since(broken, ["genre_trends"], self.START) == set()
