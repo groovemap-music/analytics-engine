@@ -221,3 +221,44 @@ async def test_a_revocation_reaches_days_older_than_the_latest_run_and_old_rows_
         await compute_and_store_activity_summary(client, activity_pool)
 
     assert await served() == []
+
+
+async def test_a_revocation_removes_only_that_subjects_counts_from_an_80_day_old_day(activity_pool: AsyncPostgreSQLPool) -> None:
+    """Two subjects were active 80 days ago: one revokes and only that subject's counts go; then the other revokes and the table is empty."""
+    moment = datetime.now(UTC)
+    async with activity_pool.connection() as conn:
+        await conn.set_autocommit(True)
+        async with conn.cursor() as cursor:
+            await cursor.execute("TRUNCATE insights.activity_summary")
+            seed = _Seed(cursor, moment)
+            for who in ("first", "second"):
+                subject = await seed.subject(who, (PRODUCT_ANALYTICS, timedelta(days=200), None))
+                await seed.event(who, subject, "play", [PRODUCT_ANALYTICS], ago=timedelta(days=80))
+
+    async def counts() -> list[tuple[str, int, int]]:
+        async with activity_pool.connection() as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT dimension_key, record_count, subject_count FROM insights.activity_summary "
+                "WHERE dimension = 'event_type' AND summary_date = %s",
+                ((moment - timedelta(days=80)).date(),),
+            )
+            return [tuple(row) for row in await cursor.fetchall()]
+
+    async def revoke(who: str) -> None:
+        async with activity_pool.connection() as conn, conn.cursor() as cursor:
+            await cursor.execute("UPDATE activity.consent_grants SET revoked_at = NOW() WHERE user_id = %s", (seed.users[who],))
+        async with httpx.AsyncClient() as client:
+            await compute_and_store_activity_summary(client, activity_pool)
+
+    async with httpx.AsyncClient() as client:
+        await compute_and_store_activity_summary(client, activity_pool)
+    assert await counts() == [("play", 2, 2)]
+
+    await revoke("first")
+    assert await counts() == [("play", 1, 1)]
+
+    await revoke("second")
+    assert await counts() == []
+    async with activity_pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("SELECT count(*) FROM insights.activity_summary")
+        assert (await cursor.fetchone())[0] == 0

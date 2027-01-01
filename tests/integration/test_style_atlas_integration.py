@@ -86,6 +86,62 @@ async def test_a_month_is_written_once_and_the_next_month_is_pinned_to_it(schema
     assert {row[0] for row in november[1]} == {"style", "ghost"}
 
 
+async def test_a_month_laid_out_from_a_partial_read_is_repaired_once_the_full_counts_are_stored(schema_owner_pool: AsyncPostgreSQLPool) -> None:
+    """F2: a first read that got 2 styles must not freeze the month; the next run with the full counts lays it out again."""
+    full = synthetic_month()
+    body = full.producer_body()
+    two = sorted(full.shares)[:2]
+    partial = {key: [row for row in rows if row.get("style") in two] for key, rows in body.items() if key != "genre_years"}
+
+    await compute_and_store_style_atlas(_client(partial), schema_owner_pool, now=OCTOBER)
+    _, partial_nodes = await _rows(schema_owner_pool, date(2026, 10, 1))
+    assert {row[1] for row in partial_nodes if row[0] == "style"} == set(two)
+
+    await compute_and_store_style_year_counts(_client(body), schema_owner_pool)
+    repaired = await compute_and_store_style_atlas(_client(body), schema_owner_pool, now=OCTOBER)
+    sectors, nodes = await _rows(schema_owner_pool, date(2026, 10, 1))
+    assert repaired == len(sectors) + len(nodes)
+    assert {row[1] for row in nodes if row[0] == "style"} == set(full.shares)
+    assert len(sectors) == 16
+
+    assert await compute_and_store_style_atlas(_client(body), schema_owner_pool, now=OCTOBER) == 0
+    assert await _rows(schema_owner_pool, date(2026, 10, 1)) == (sectors, nodes)
+
+
+async def test_the_documented_redo_of_a_month_lays_it_out_again(schema_owner_pool: AsyncPostgreSQLPool) -> None:
+    """docs/operations.md: delete the month's rows from both tables and the next run lays it out."""
+    body = synthetic_month().producer_body()
+    await compute_and_store_style_year_counts(_client(body), schema_owner_pool)
+    await compute_and_store_style_atlas(_client(body), schema_owner_pool, now=OCTOBER)
+    month = await _rows(schema_owner_pool, date(2026, 10, 1))
+
+    async with schema_owner_pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("DELETE FROM insights.style_atlas_layout WHERE month = '2026-10-01'")
+        await cursor.execute("DELETE FROM insights.genre_atlas_sectors WHERE month = '2026-10-01'")
+    assert await _rows(schema_owner_pool, date(2026, 10, 1)) == ([], [])
+
+    assert await compute_and_store_style_atlas(_client(body), schema_owner_pool, now=OCTOBER) > 0
+    assert await _rows(schema_owner_pool, date(2026, 10, 1)) == month
+
+
+async def test_a_really_smaller_catalog_is_accepted_after_the_documented_deletes(schema_owner_pool: AsyncPostgreSQLPool) -> None:
+    """docs/operations.md: a read under half of last month's styles is refused until last month's node rows are deleted."""
+    full = synthetic_month()
+    await compute_and_store_style_atlas(_client(full.producer_body()), schema_owner_pool, now=OCTOBER)
+    body = next_month(full).producer_body()
+    keep = sorted(full.shares)[: len(full.shares) // 3]
+    small = {key: [row for row in rows if row.get("style") in keep] for key, rows in body.items() if key != "genre_years"}
+
+    assert await compute_and_store_style_atlas(_client(small), schema_owner_pool, now=NOVEMBER) == 0
+    assert await _rows(schema_owner_pool, date(2026, 11, 1)) == ([], [])
+
+    async with schema_owner_pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("DELETE FROM insights.style_atlas_layout WHERE month = '2026-10-01'")
+    assert await compute_and_store_style_atlas(_client(small), schema_owner_pool, now=NOVEMBER) > 0
+    _, nodes = await _rows(schema_owner_pool, date(2026, 11, 1))
+    assert {row[1] for row in nodes if row[0] == "style"} == set(keep)
+
+
 async def test_the_stored_month_reads_back_as_an_atlas_with_derived_lifecycles(schema_owner_pool: AsyncPostgreSQLPool) -> None:
     async with schema_owner_pool.connection() as conn, conn.cursor() as cursor:
         assert (await read_style_atlas(cursor)).month is None

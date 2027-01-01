@@ -30,6 +30,8 @@ class _Atlas:
         self.transactions = 0
         # Rows a concurrent run commits between this run's first check and its write.
         self.concurrent_sectors: list[tuple[Any, ...]] = []
+        # The styles ``insights.style_parents`` holds, as the year-count step stored them.
+        self.stored_parent_styles: set[str] = set()
 
     def pool(self) -> MagicMock:
         atlas = self
@@ -53,6 +55,15 @@ class _Atlas:
                     self.result = [(None,)]
                 elif sql.startswith("SELECT 1 FROM insights.genre_atlas_sectors"):
                     self.result = [(1,)] if any(month == params[0] for month, _genre in atlas.sectors) else []
+                elif sql.startswith("SELECT count(*) FROM ( SELECT style FROM insights.style_parents"):
+                    laid = {row[2] for (month, kind, *_r), row in atlas.nodes.items() if month == params[0] and kind == "style"}
+                    self.result = [(len(atlas.stored_parent_styles - laid),)]
+                elif sql.startswith("SELECT count(DISTINCT style) FROM insights.style_parents"):
+                    self.result = [(len(atlas.stored_parent_styles),)]
+                elif sql.startswith("DELETE FROM insights.genre_atlas_sectors"):
+                    atlas.sectors = {k: v for k, v in atlas.sectors.items() if k[0] != params[0]}
+                elif sql.startswith("DELETE FROM insights.style_atlas_layout"):
+                    atlas.nodes = {k: v for k, v in atlas.nodes.items() if k[0] != params[0]}
                 elif sql.startswith("SELECT month, genre, ring_order"):
                     earlier = [month for month, _genre in atlas.sectors if month < params[0]]
                     latest = max(earlier, default=None)
@@ -190,7 +201,74 @@ class TestASecondRunInTheSameMonth:
         assert written == 0
         client.get.assert_not_awaited()
         assert atlas.month_rows(date(2026, 10, 1)) == before
-        assert _no_computation_log.await_args.args[1:3] == ("style_atlas", "completed")
+        # Nothing was computed, so the run is not "completed" and /status keeps the last real run's time.
+        assert _no_computation_log.await_args.args[1:3] == ("style_atlas", "kept_previous")
+
+    @pytest.mark.asyncio
+    async def test_a_month_laid_out_from_a_partial_read_is_laid_out_again_once_the_styles_are_stored(self) -> None:
+        full = synthetic_month()
+        body = full.producer_body()
+        styles = sorted(full.shares)
+        partial_body = {**body, "style_parents": [r for r in body["style_parents"] if r["style"] in styles[:2]]}
+        partial_body["style_years"] = [r for r in body["style_years"] if r["style"] in styles[:2]]
+        atlas = _Atlas()
+        atlas.stored_parent_styles = set(styles[:2])
+        await compute_and_store_style_atlas(_client(partial_body), atlas.pool(), now=OCTOBER)
+        assert {row[2] for row in atlas.month_rows(date(2026, 10, 1))[1] if row[1] == "style"} == set(styles[:2])
+
+        # The catalog is complete again and the year-count step has stored every style.
+        atlas.stored_parent_styles = set(styles)
+        client = _client(body)
+        written = await compute_and_store_style_atlas(client, atlas.pool(), now=datetime(2026, 10, 24, tzinfo=UTC))
+
+        sectors, nodes = atlas.month_rows(date(2026, 10, 1))
+        assert {row[2] for row in nodes if row[1] == "style"} == set(full.shares)
+        assert written == len(sectors) + len(nodes)
+        assert len(sectors) == 16
+
+        # And now that it is complete, the next run leaves it alone.
+        again = _client(body)
+        assert await compute_and_store_style_atlas(again, atlas.pool(), now=datetime(2026, 10, 25, tzinfo=UTC)) == 0
+        again.get.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_one_new_style_among_many_leaves_the_month_as_it_is(self, _no_computation_log: AsyncMock) -> None:
+        full = synthetic_month()
+        assert len(full.shares) >= 40
+        atlas = _Atlas()
+        atlas.stored_parent_styles = set(full.shares)
+        await compute_and_store_style_atlas(_client(full.producer_body()), atlas.pool(), now=OCTOBER)
+        before = atlas.month_rows(date(2026, 10, 1))
+
+        # A mid-month reload adds one style; the year-count step stores it.
+        atlas.stored_parent_styles = {*full.shares, "A New Style"}
+        client = _client(full.producer_body())
+        written = await compute_and_store_style_atlas(client, atlas.pool(), now=datetime(2026, 10, 24, tzinfo=UTC))
+
+        assert written == 0
+        client.get.assert_not_awaited()
+        assert atlas.month_rows(date(2026, 10, 1)) == before
+        assert _no_computation_log.await_args.args[1:3] == ("style_atlas", "kept_previous")
+        assert "1 of" in _no_computation_log.await_args.kwargs["error_message"]
+
+    @pytest.mark.asyncio
+    async def test_a_read_far_smaller_than_the_previous_map_is_refused(self, _no_computation_log: AsyncMock) -> None:
+        full = synthetic_month()
+        atlas = _Atlas()
+        await compute_and_store_style_atlas(_client(full.producer_body()), atlas.pool(), now=OCTOBER)
+        body = next_month(full).producer_body()
+        keep = sorted(full.shares)[:2]
+        body = {
+            "style_parents": [r for r in body["style_parents"] if r["style"] in keep],
+            "style_years": [r for r in body["style_years"] if r["style"] in keep],
+        }
+
+        written = await compute_and_store_style_atlas(_client(body), atlas.pool(), now=NOVEMBER)
+
+        assert written == 0
+        assert atlas.month_rows(date(2026, 11, 1)) == ([], [])
+        assert _no_computation_log.await_args.args[1:3] == ("style_atlas", "kept_previous")
+        assert "partial read" in _no_computation_log.await_args.kwargs["error_message"]
 
     @pytest.mark.asyncio
     async def test_a_run_that_loses_a_race_to_a_concurrent_writer_leaves_its_rows(self) -> None:

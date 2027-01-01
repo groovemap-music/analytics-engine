@@ -10,6 +10,11 @@ All notable changes to this project will be documented here by Commitizen.
 
 - **An invalid `INSIGHTS_SCHEDULE_HOURS` stops startup.** Before, zero, a negative number, text or a decimal (`0`, `-3`, `six`, `2.5`) was silently replaced by `24`, so a typo changed the cycle without a word. Now the engine exits at startup with a message such as `INSIGHTS_SCHEDULE_HOURS must be a whole number of hours, 1 or more, got '2.5'`. What to do: set it to a whole number of hours (for example `6`), or unset it or leave it blank for the 24-hour default. Check the logs for the message if the engine does not come up after a deploy. Unset, blank and values with surrounding spaces behave as before.
 
+### Fix
+
+- A revoked consent now leaves all 90 served days of the activity summary at the next run, not only the last seven. Rows older than 90 days are deleted at the first run after the upgrade, and the response cache key carries the date.
+- A Genre Atlas laid out from a partial read no longer stays wrong for the month: a run that finds 5% or more of the stored styles missing from the month's layout lays it out again (fewer are new styles and wait for next month), and a read far smaller than what is stored or in last month's map is refused. A month already laid out is recorded `kept_previous`, not `completed`, so `/status` no longer shows a new `last_computed` for an unchanged map. Clients that switch on the status value need to accept `kept_previous`: graph-explorer counts only `completed` and `never_run` as healthy, so it needs the release that accepts `kept_previous`.
+
 ### Feat
 
 - Refuse an invalid `INSIGHTS_SCHEDULE_HOURS` at startup, following the same rule as `INSIGHTS_SCHEDULE_START`.

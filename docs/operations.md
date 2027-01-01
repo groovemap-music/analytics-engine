@@ -216,6 +216,31 @@ A run whose producer answers but gives it nothing to write (no items, or a style
 
 A lost network or host wasn't measured. In that case the backend can't see the client go, so the transaction can stay open until TCP keepalive ends it. If dead rows climb with no run in progress, check `pg_stat_activity` for an old `idle in transaction` session.
 
+### Consent changes and the activity summary
+
+A revocation takes effect at the next `activity_summary` run, not at the moment the grant is revoked, so up to one interval later (24 hours by default, see [Scheduling](#scheduling)). Until that run, the stored counts and `GET /api/insights/activity-summary` still include the subject. The run rewrites all 90 days the endpoint serves and deletes every older row, so after it no served day holds the revoked subject's counts. Rows older than 90 days are deleted at the first run after an upgrade to this behaviour. Today nothing makes it take effect sooner: a restart does not, because it skips every computation that succeeded within the interval (and with `INSIGHTS_SCHEDULE_START` it runs nothing until the next start time). gm-analytics-engine-mo5t adds a run-now command and will update this text. There is no per-subject delete.
+
+When consent is granted again, the subject is counted again from the next run: the run reads the activity tables as they stand and the re-check finds a grant in effect, so their events inside the last 90 days (whose write-time consent snapshot is unchanged) reappear in every day they belong to. Events older than 90 days were removed with the old rows and do not come back.
+
+### The Genre Atlas month
+
+The atlas computation lays the month out once and then leaves it alone, recorded as `kept_previous` (reason: already laid out), not `completed`, so `/api/insights/status` keeps the `last_computed` of the run that did the layout. A month laid out from a partial catalog read (a cycle that overlapped a reload, or the first cycle after a fresh deploy) repairs itself: when 5% or more of the styles in `insights.style_parents` have no node in the month's layout, the next run lays the month out again from a fresh read and replaces the month's rows. Fewer missing styles are new ones a mid-month reload added: the map holds still, the reason on the `kept_previous` row says how many, and they appear next month (or after the redo below). A read with fewer than half the styles already known (stored, or in last month's map) is refused with `kept_previous` and a reason naming the partial read; the previous month's map stays the one served.
+
+To redo a month by hand, for example to bring in new styles early, delete its rows and let the next cycle lay it out:
+
+```sql
+DELETE FROM insights.style_atlas_layout WHERE month = '2027-01-01';
+DELETE FROM insights.genre_atlas_sectors WHERE month = '2027-01-01';
+```
+
+A catalog that really is smaller (under half the styles of last month's map) is refused every month. To accept it, delete last month's node rows, which are the reference the run compares with. Keep last month's sector rows, which still pin the ring order. The map served until the next run lays the new month out is then empty, so do it just before a cycle:
+
+```sql
+DELETE FROM insights.style_atlas_layout WHERE month = '2026-12-01';
+```
+
+`tests/integration/test_style_atlas_integration.py` runs both sets of statements.
+
 ## Operator checks
 
 The recipes below are the maintained repository interface. `just --summary` lists them, and `just --dry-run check` shows the authoritative dependency graph without executing it.
