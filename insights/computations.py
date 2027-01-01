@@ -229,10 +229,12 @@ class KeptPrevious:
 
     The producer answered, but with nothing this computation can write (no items, or a result
     missing a part it needs), so the stored rows from the last successful run stay as they are.
-    ``reason`` says why; it is logged at warning and kept in the run's ``error_message``.
+    ``reason`` says why; it is logged at warning and kept in the run's ``error_message``. An
+    ``expected`` keep (the work is already done and nothing changed) is logged at info instead.
     """
 
     reason: str
+    expected: bool = False
 
 
 type _Operation[**Q] = Callable[Concatenate[httpx.AsyncClient, Any, Q], Coroutine[Any, Any, int | KeptPrevious]]
@@ -255,7 +257,10 @@ def _record_lifecycle(insight_type: str, failure_message: str) -> Callable[[_Ope
             try:
                 outcome = await operation(client, pool, *args, **kwargs)
                 if isinstance(outcome, KeptPrevious):
-                    logger.warning("⚠️ Nothing to store — keeping the previous snapshot", insight_type=insight_type, reason=outcome.reason)
+                    if outcome.expected:
+                        logger.info("📊 Nothing changed — keeping the stored snapshot", insight_type=insight_type, reason=outcome.reason)
+                    else:
+                        logger.warning("⚠️ Nothing to store — keeping the previous snapshot", insight_type=insight_type, reason=outcome.reason)
                     await _log_computation(pool, insight_type, KEPT_PREVIOUS, started_at, 0, error_message=outcome.reason, run_id=run_id)
                     return 0
                 await _log_computation(pool, insight_type, "completed", started_at, outcome, run_id=run_id)
@@ -467,6 +472,24 @@ async def compute_and_store_style_year_counts(client: httpx.AsyncClient, pool: A
 # turns the loser into a no-op instead of a second, interleaved layout.
 _STYLE_ATLAS_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext('insights.style_atlas'))"
 _STYLE_ATLAS_MONTH_EXISTS_SQL: Final = "SELECT 1 FROM insights.genre_atlas_sectors WHERE month = %s LIMIT 1"
+# A style the year-count step stored a parent for that the month's layout has no node for. A few
+# are new styles (a reload added them mid-month); a share of the stored styles means the layout
+# was drawn from a partial read.
+_STYLE_ATLAS_MISSING_STYLES_SQL: Final = """
+    SELECT count(*) FROM (
+        SELECT style FROM insights.style_parents
+        EXCEPT
+        SELECT style FROM insights.style_atlas_layout WHERE month = %s AND node_kind = 'style'
+    ) AS missing
+"""
+_STYLE_ATLAS_STORED_STYLES_SQL: Final = "SELECT count(DISTINCT style) FROM insights.style_parents"
+_STYLE_ATLAS_DELETE_SECTORS_SQL: Final = "DELETE FROM insights.genre_atlas_sectors WHERE month = %s"
+_STYLE_ATLAS_DELETE_NODES_SQL: Final = "DELETE FROM insights.style_atlas_layout WHERE month = %s"
+# The month is laid out again when this share of the stored styles, or more, has no node. Below it the
+# missing styles are new ones a mid-month reload added: the map holds still and they appear next month.
+_STYLE_ATLAS_PARTIAL_SHARE: Final = 0.05
+# A read with fewer styles than this share of the stored counts or last month's map is refused.
+_STYLE_ATLAS_MIN_READ_SHARE: Final = 0.5
 _STYLE_ATLAS_PINNED_SECTORS_SQL: Final = """
     SELECT month, genre, ring_order, sector_start, sector_end, x, y
     FROM insights.genre_atlas_sectors
@@ -482,14 +505,36 @@ def atlas_month(now: datetime | None = None) -> date:
     return moment.date().replace(day=1)
 
 
+async def _atlas_month_gap(cursor: Any, month: date) -> tuple[int, int, bool]:
+    """Count the stored styles the month's layout has no node for.
+
+    Returns ``(missing, stored, partial)``. ``partial`` is true when ``missing`` is at least
+    :data:`_STYLE_ATLAS_PARTIAL_SHARE` of ``stored``: that many absent styles means the layout
+    was drawn from a partial read. A smaller gap is new styles, which the month's map ignores.
+    """
+    await cursor.execute(_STYLE_ATLAS_MISSING_STYLES_SQL, (month,))
+    missing = int((await cursor.fetchone())[0])
+    await cursor.execute(_STYLE_ATLAS_STORED_STYLES_SQL)
+    stored = int((await cursor.fetchone())[0])
+    return missing, stored, missing > 0 and missing >= stored * _STYLE_ATLAS_PARTIAL_SHARE
+
+
 @_record_lifecycle("style_atlas", "❌ Style atlas computation failed")
 async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, now: datetime | None = None) -> int | KeptPrevious:
     """Lay out the month's Genre Atlas and store its sectors and nodes, once per month.
 
-    A month that already has ``insights.genre_atlas_sectors`` rows is a no-op, before any
-    producer read: the layout is the month's frame, so a daily run never moves it. Otherwise
-    the ring order and sector frames are pinned to the latest earlier month's rows (see
+    A month that already has ``insights.genre_atlas_sectors`` rows is left alone, before any
+    producer read: the layout is the month's frame, so a daily run never moves it. The run is
+    recorded ``kept_previous`` (not ``completed``), because nothing was computed. The one
+    exception is a month drawn from a partial read: when 5% or more of the styles in
+    ``insights.style_parents`` have no node, it is laid out again and replaces its rows. Fewer
+    missing styles are new ones a mid-month reload added (the threshold is a share, not zero,
+    for that reason); the map keeps holding still, the count goes in the reason, and they
+    appear next month. Otherwise the ring order and sector frames are pinned to the latest earlier month's rows (see
     :mod:`insights.style_atlas`), and both tables are written in one transaction.
+
+    A read with fewer than half the styles the database already knows (stored parents, or last
+    month's map) is refused the same way, so a partial read cannot replace a good map.
 
     The layout reads the producer's style-year-counts response itself, not the stored
     ``insights.style_parents``. The lean between ring neighbours and the ring's genre overlap
@@ -499,15 +544,24 @@ async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, no
     (:mod:`insights.style_lifecycle`).
 
     Returns:
-        The number of rows written across both tables, 0 for a no-op.
+        The number of rows written across both tables, or :class:`KeptPrevious` when the month's
+        layout is already complete or the read is too small to lay out.
     """
     month = atlas_month(now)
     async with pool.connection() as conn, conn.cursor() as cursor:
         cursor = cast("Any", cursor)
         await cursor.execute(_STYLE_ATLAS_MONTH_EXISTS_SQL, (month,))
-        if await cursor.fetchone() is not None:
-            logger.info("📊 Style atlas already laid out for this month", month=month.isoformat())
-            return 0
+        laid_out = await cursor.fetchone() is not None
+        missing, stored_styles, partial = await _atlas_month_gap(cursor, month)
+        if laid_out and not partial:
+            return KeptPrevious(
+                f"{month.isoformat()} is already laid out; {missing} of {stored_styles} stored styles are new and have no node until next month",
+                expected=True,
+            )
+        if laid_out:
+            logger.warning(
+                "⚠️ Style atlas month lacks stored styles — laying it out again", month=month.isoformat(), missing=missing, stored=stored_styles
+            )
         await cursor.execute(_STYLE_ATLAS_PINNED_SECTORS_SQL, (month,))
         pinned_rows = await cursor.fetchall()
         previous_positions: dict[str, tuple[float, float]] = {}
@@ -522,6 +576,14 @@ async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, no
         return KeptPrevious(
             f"the style atlas input is missing a half (style_years={len(style_years)}, style_parents={len(style_shares)}); "
             f"{month.isoformat()} is not laid out"
+        )
+
+    known_styles = max(stored_styles, len(previous_positions))
+    read_styles = len({row["style"] for row in style_shares})
+    if read_styles < known_styles * _STYLE_ATLAS_MIN_READ_SHARE:
+        return KeptPrevious(
+            f"the style atlas read has {read_styles} styles but {known_styles} are already known (stored or in the previous map); "
+            f"{month.isoformat()} is not laid out from a partial read"
         )
 
     pinned = [Sector(genre, ring_order, start, end, x, y) for _month, genre, ring_order, start, end, x, y in pinned_rows]
@@ -555,8 +617,11 @@ async def compute_and_store_style_atlas(client: httpx.AsyncClient, pool: Any, no
             await cursor.execute(_STYLE_ATLAS_LOCK_SQL)
             await cursor.execute(_STYLE_ATLAS_MONTH_EXISTS_SQL, (month,))
             if await cursor.fetchone() is not None:
-                logger.info("📊 Style atlas written by a concurrent run — leaving it", month=month.isoformat())
-                return 0
+                if not (await _atlas_month_gap(cursor, month))[2]:
+                    logger.info("📊 Style atlas written by a concurrent run — leaving it", month=month.isoformat())
+                    return 0
+                await cursor.execute(_STYLE_ATLAS_DELETE_NODES_SQL, (month,))
+                await cursor.execute(_STYLE_ATLAS_DELETE_SECTORS_SQL, (month,))
             await cursor.executemany(
                 """
                 INSERT INTO insights.genre_atlas_sectors (month, genre, ring_order, sector_start, sector_end, x, y)
@@ -1154,17 +1219,16 @@ def _activity_summary_rows(buckets: dict[tuple[date, str, str], _ActivityBucket]
 
 
 async def _store_activity_summary(pool: Any, until: date, rows: Iterable[tuple[Any, ...]]) -> None:
-    """Replace the summary rows covering ``[since, until)`` with ``rows``, and drop every older row.
+    """Replace every summary row before ``until`` with ``rows``, in one transaction.
 
-    The window starts wherever the oldest summarised day is; rows before it fall outside what the endpoint serves and what any run recomputes, so
-    they could only go stale; they are deleted rather than kept.
+    ``rows`` cover the whole span the endpoint serves, so the delete takes the older rows with
+    it: nothing is left that no later run would recompute and that could go stale.
 
-    The window is rewritten even when it is empty, which is where this differs from the
+    The table is rewritten even when ``rows`` is empty, which is where this differs from the
     catalog-derived computations above: those keep the previous snapshot on an empty producer
     result (see :class:`KeptPrevious`), because an empty result there means the producer had
-    nothing to say. An
-    empty result here can mean a subject revoked consent, and the previous run's counts for
-    that subject must not survive it.
+    nothing to say. An empty result here can mean a subject revoked consent, and the previous
+    run's counts for that subject must not survive it.
     """
     async with pool.connection() as conn:
         await conn.set_autocommit(False)
