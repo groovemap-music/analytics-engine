@@ -7,12 +7,14 @@ import calendar
 import contextlib
 import time
 from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, Final, ParamSpec, cast
 
 import httpx
+import psycopg
 import structlog
 from common import describe_exception
 from psycopg.types.json import Jsonb
@@ -44,7 +46,8 @@ from insights.telemetry import computation_span, record_computation
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Coroutine, Iterable
+    from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable
+    from contextlib import AbstractAsyncContextManager
     from datetime import date
     from uuid import UUID
 
@@ -193,12 +196,14 @@ async def _log_computation(
 
 
 async def mark_interrupted_runs(pool: Any) -> int:
-    """Close every run still marked ``running`` as ``interrupted``; returns how many.
+    """Close every run still marked ``running`` as ``interrupted``, unless a live process holds its lock; returns how many.
 
-    Called once at startup, before the scheduler starts: a ``running`` row can only belong to a
-    process that is gone, because computations run inside this one process. SIGKILL, an OOM kill and
-    a power loss all run no code, so this sweep is how those runs become visible, as soon as the
-    engine is back. SIGTERM is closed by the wrapper itself.
+    Called once at startup, before the scheduler starts. A ``running`` row is the mark of a run
+    whose process is gone, with one exception: ``analytics-engine run-now`` may be running in
+    another container, and it holds the computation's lock (see :func:`computation_lock`) for as
+    long as it runs. Such a row is left alone; the lock is the proof of life. SIGKILL, an OOM kill
+    and a power loss all run no code and drop the lock with the connection, so this sweep is how
+    those runs become visible, as soon as the engine is back. SIGTERM is closed by the wrapper itself.
     """
     async with pool.connection() as conn, conn.cursor() as cursor:
         cursor = cast("Any", cursor)
@@ -209,7 +214,9 @@ async def mark_interrupted_runs(pool: Any) -> int:
                 duration_ms = (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint,
                 error_message = 'the engine stopped before this run finished'
             WHERE status = 'running'
-            """
+              AND pg_try_advisory_xact_lock(%s, hashtext(insight_type))
+            """,
+            (COMPUTATION_LOCK_CLASS,),
         )
         count = int(cursor.rowcount or 0)
     if count:
@@ -1261,7 +1268,7 @@ async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: An
     Args:
         client: Unused. Every other computation fetches from catalog-api; this one reads the
             shared database, and keeps the signature so ``_record_lifecycle`` and
-            ``run_all_computations`` treat all ten computations identically.
+            ``run_all_computations`` treat all twelve computations identically.
         pool: The shared PostgreSQL pool. The ``activity`` and ``insights`` schemas live in
             the same database.
         days: Whole UTC days to summarise, including today. Defaults to the most the
@@ -1313,6 +1320,7 @@ def _may_have_changed_rows(name: str, rows: int | None) -> bool:
 # ``computation_log.insight_type``, the name ``INSIGHTS_COMPUTATIONS`` takes, and an
 # ``/api/insights/status`` entry.
 COMPUTATION_NAMES: Final[tuple[str, ...]] = (
+    "activity_summary",
     "artist_centrality",
     "genre_trends",
     "style_year_counts",
@@ -1324,8 +1332,53 @@ COMPUTATION_NAMES: Final[tuple[str, ...]] = (
     "data_completeness",
     "community_enrichment",
     "release_rarity",
-    "activity_summary",
 )
+
+# Computations that hold a transaction open for an hour or more. A cycle runs them last, and holds them
+# back while a quick computation is still failing, so a short catalog-api outage does not park the
+# quick results behind the walk.
+SLOW_COMPUTATIONS: Final = frozenset({"release_rarity"})
+
+# ``errors`` value for a computation that another process is already running.
+BUSY_MESSAGE: Final = "already running in another process"
+# First key of the PostgreSQL advisory lock that keeps two processes from running the same computation
+# at once (the second key is a hash of the computation's name). "INSG" in ASCII.
+COMPUTATION_LOCK_CLASS: Final = 0x494E5347
+
+
+@asynccontextmanager
+async def computation_lock(pool: Any, name: str) -> AsyncIterator[bool]:
+    """Hold the database lock for computation ``name``, yielding False at once when another process holds it.
+
+    The scheduler takes it for each computation it runs and so does ``analytics-engine run-now``,
+    so the two never run the same computation together (two rarity walks would each hold an
+    hour-long transaction). It is a session advisory lock on a connection of its own, opened from
+    the pool's connection parameters and closed at the end: it never takes one of the shared
+    pool's connections, so a pool of one still runs the computation and the read API keeps its
+    connections during an hour-long walk. The server drops the lock if that connection or the
+    process dies.
+    """
+    conn = await psycopg.AsyncConnection.connect(**pool.connection_params, autocommit=True)
+    try:
+        cursor = await conn.execute("SELECT pg_try_advisory_lock(%s, hashtext(%s))", (COMPUTATION_LOCK_CLASS, name))
+        row = await cursor.fetchone()
+        yield bool(row and row[0])
+    finally:
+        # Unlock before closing, so the next taker does not race the server noticing the closed
+        # connection. Closing releases it anyway if the unlock fails.
+        with contextlib.suppress(Exception):
+            await conn.execute("SELECT pg_advisory_unlock_all()")
+        with contextlib.suppress(Exception):
+            await conn.close()
+
+
+class _ComputationBusyError(Exception):
+    """Another process holds the computation's lock."""
+
+
+@asynccontextmanager
+async def _unguarded() -> AsyncIterator[bool]:
+    yield True
 
 
 async def run_all_computations(
@@ -1336,12 +1389,25 @@ async def run_all_computations(
     cache: InsightsCache | None = None,
     only: Collection[str] | None = None,
     errors: dict[str, str] | None = None,
+    on_outcome: Callable[[str, str | None], None] | None = None,
+    defer_slow: bool = False,
+    deferred: list[str] | None = None,
+    guard: Callable[[str], AbstractAsyncContextManager[bool]] | None = None,
 ) -> dict[str, int]:
     """Run all insight computations and return row counts per type.
 
     ``only`` restricts the run to the named computations (the scheduler re-runs just the ones
     that failed). Failures never stop the others; pass an ``errors`` dict to learn which
     computations failed (name -> error), since the return value holds only those that succeeded.
+    ``on_outcome(name, error)`` is called as each computation finishes (``error`` is ``None`` on
+    success), so a caller can report a failure while the rest of the pass is still running.
+
+    With ``defer_slow``, a slow computation (see ``SLOW_COMPUTATIONS``) is skipped once any
+    computation has failed in this pass, and appended to ``deferred``, so the caller can retry the
+    quick ones before the walk begins.
+
+    With a ``guard``, each computation runs only while ``guard(name)`` yields True; a computation
+    another process is already running is reported in ``errors`` as ``BUSY_MESSAGE`` and skipped.
 
     With a ``cache``, its generation advances as soon as each computation that may have changed
     its stored rows returns (see :func:`_may_have_changed_rows`), so the endpoints serve the new
@@ -1356,6 +1422,7 @@ async def run_all_computations(
     errors.clear()
 
     computations: list[tuple[str, Callable[[], Coroutine[Any, Any, int]]]] = [
+        ("activity_summary", lambda: compute_and_store_activity_summary(client, pool)),
         ("artist_centrality", lambda: compute_and_store_artist_centrality(client, pool)),
         ("genre_trends", lambda: compute_and_store_genre_trends(client, pool)),
         ("style_year_counts", lambda: compute_and_store_style_year_counts(client, pool)),
@@ -1370,11 +1437,17 @@ async def run_all_computations(
         ("data_completeness", lambda: compute_and_store_data_completeness(client, pool)),
         ("community_enrichment", lambda: compute_and_store_community_enrichment(client, pool)),
         ("release_rarity", lambda: compute_and_store_rarity(client, pool)),
-        ("activity_summary", lambda: compute_and_store_activity_summary(client, pool)),
     ]
 
     for name, factory in computations:
         if only is not None and name not in only:
+            continue
+        if defer_slow and errors and name in SLOW_COMPUTATIONS:
+            logger.warning(
+                "⏸️ Holding back a slow computation until the quick ones that failed have been retried", computation=name, failed=sorted(errors)
+            )
+            if deferred is not None:
+                deferred.append(name)
             continue
         started = time.perf_counter()
         rows: int | None = None
@@ -1383,14 +1456,25 @@ async def run_all_computations(
             # measures, so a slow computation is attributable to the calls it made. The
             # exception is re-raised through the span (which marks it ERROR) and caught here,
             # because one failed computation must not stop the remaining ones.
-            with computation_span(name):
-                results[name] = rows = await factory()
+            async with guard(name) if guard is not None else _unguarded() as acquired:
+                if not acquired:
+                    raise _ComputationBusyError(name)
+                with computation_span(name):
+                    results[name] = rows = await factory()
+        except _ComputationBusyError:
+            logger.warning("⚠️ Computation skipped: it is already running in another process", computation=name)
+            errors[name] = BUSY_MESSAGE
+            if on_outcome is not None:
+                on_outcome(name, BUSY_MESSAGE)
+            continue
         except Exception as e:
             record_computation(name, time.perf_counter() - started, success=False)
             logger.error("❌ Computation failed — continuing with remaining computations", computation=name, error=describe_exception(e))
             errors[name] = describe_exception(e)
         else:
             record_computation(name, time.perf_counter() - started, success=True)
+        if on_outcome is not None:
+            on_outcome(name, errors.get(name))
         if cache is not None and _may_have_changed_rows(name, rows):
             # Never raises. A failed bump is owed: the cache is bypassed until a background retry
             # advances the generation, so the endpoints answer from these rows either way.

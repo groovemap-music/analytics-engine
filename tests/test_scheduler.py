@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Iterator  # noqa: TC003
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -168,3 +169,80 @@ class TestSchedulerRetriesFailedComputations:
         health = module.get_health_data()
         assert health["last_computation"] is None
         assert health["failed_computations"] == ["genre_trends"]
+
+
+class TestFailuresAreReportedAsTheyHappen:
+    @pytest.mark.asyncio
+    async def test_health_lists_a_failure_while_the_pass_is_still_running(self) -> None:
+        """F4: a failed computation is in health at once, not after the hour-long rarity walk."""
+        from insights import insights as module
+
+        seen_during_pass: list[list[str]] = []
+
+        async def mock_run_all(_client: object, _pool: object, **kwargs: Any) -> dict[str, int]:
+            on_outcome = kwargs["on_outcome"]
+            on_outcome("artist_centrality", "catalog-api down")
+            seen_during_pass.append(module.get_health_data()["failed_computations"])
+            on_outcome("genre_trends", None)
+            on_outcome("artist_centrality", None)
+            seen_during_pass.append(module.get_health_data()["failed_computations"])
+            return {}
+
+        module._failed_computations = []
+        with patch.object(module, "run_all_computations", side_effect=mock_run_all):
+            await module._run_cycle(AsyncMock(), AsyncMock(), ("artist_centrality", "genre_trends"), module._now(), None, None)
+
+        assert seen_during_pass == [["artist_centrality"], []]
+
+    @pytest.mark.asyncio
+    async def test_quick_failures_are_retried_before_rarity_starts(self) -> None:
+        """F4: a ten-second catalog-api outage must not hold the quick computations behind the rarity walk."""
+        from datetime import timedelta
+
+        from insights import insights as module
+
+        calls: list[tuple[Any, bool]] = []
+
+        async def mock_run_all(_client: object, _pool: object, **kwargs: Any) -> dict[str, int]:
+            calls.append((kwargs.get("only"), kwargs["defer_slow"]))
+            if len(calls) == 1:
+                kwargs["errors"]["genre_trends"] = "down"
+                kwargs["deferred"].append("release_rarity")
+            return {}
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        with (
+            patch.object(module, "run_all_computations", side_effect=mock_run_all),
+            patch("asyncio.sleep", side_effect=no_sleep),
+        ):
+            await module._run_cycle(AsyncMock(), AsyncMock(), module.COMPUTATION_NAMES, module._now() + timedelta(hours=1), None, None)
+
+        assert calls == [(None, True), ({"genre_trends", "release_rarity"}, True)]
+
+    @pytest.mark.asyncio
+    async def test_rarity_is_not_held_back_once_the_quick_retries_are_spent(self) -> None:
+        from datetime import timedelta
+
+        from insights import insights as module
+
+        defer_flags: list[bool] = []
+
+        async def mock_run_all(_client: object, _pool: object, **kwargs: Any) -> dict[str, int]:
+            defer_flags.append(kwargs["defer_slow"])
+            if kwargs["defer_slow"]:
+                kwargs["errors"]["genre_trends"] = "down for good"
+                kwargs["deferred"].append("release_rarity")
+            return {}
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        with (
+            patch.object(module, "run_all_computations", side_effect=mock_run_all),
+            patch("asyncio.sleep", side_effect=no_sleep),
+        ):
+            await module._run_cycle(AsyncMock(), AsyncMock(), module.COMPUTATION_NAMES, module._now() + timedelta(days=1), None, None)
+
+        assert defer_flags[: module.QUICK_RETRY_LIMIT + 1] == [True] * module.QUICK_RETRY_LIMIT + [False]

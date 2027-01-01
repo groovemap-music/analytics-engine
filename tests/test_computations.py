@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 # Every computation run_all_computations drives, in the order it drives them.
 COMPUTATION_NAMES = (
+    "activity_summary",  # first: it needs no catalog-api, so an outage there cannot hold it back (F4)
     "artist_centrality",
     "genre_trends",
     "style_year_counts",
@@ -29,7 +30,6 @@ COMPUTATION_NAMES = (
     "data_completeness",
     "community_enrichment",
     "release_rarity",
-    "activity_summary",
 )
 
 
@@ -1227,7 +1227,8 @@ class TestCacheGenerationAdvancesPerComputation:
 
         assert started_in["style_landmarks"] == started_in["style_atlas"]
         assert started_in["anniversaries"] == started_in["label_longevity"] + 1
-        assert await cache.generation() == started_in["activity_summary"] + 1
+        # Two bumps in the whole cycle: the activity summary (first) and the failed label longevity.
+        assert await cache.generation() == 2
 
     @pytest.mark.asyncio
     async def test_runs_without_a_cache(self) -> None:
