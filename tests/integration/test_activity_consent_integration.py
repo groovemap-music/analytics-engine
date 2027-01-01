@@ -184,3 +184,40 @@ async def test_the_summary_counts_consented_activity_and_drops_a_subject_who_rev
     async with activity_pool.connection() as conn, conn.cursor() as cursor:
         await cursor.execute("UPDATE activity.consent_grants SET revoked_at = NOW() WHERE user_id = %s", (seed.users["consenting"],))
     assert await _summary(activity_pool) == []
+
+
+async def test_a_revocation_reaches_days_older_than_the_latest_run_and_old_rows_are_dropped(activity_pool: AsyncPostgreSQLPool) -> None:
+    """F1: one event 10 days ago and one today; the run after a revocation must clear both days, and 90+ day rows must go."""
+    moment = datetime.now(UTC)
+    async with activity_pool.connection() as conn:
+        await conn.set_autocommit(True)
+        async with conn.cursor() as cursor:
+            seed = _Seed(cursor, moment)
+            subject = await seed.subject("veteran", (PRODUCT_ANALYTICS, timedelta(days=200), None))
+            await seed.event("veteran", subject, "play", [PRODUCT_ANALYTICS], ago=timedelta(days=10))
+            await seed.event("veteran", subject, "play", [PRODUCT_ANALYTICS])
+            await cursor.execute(
+                "INSERT INTO insights.activity_summary (summary_date, dimension, dimension_key, record_count, subject_count) "
+                "VALUES (%s, 'event_type', 'play', 1, 1)",
+                ((moment - timedelta(days=120)).date(),),
+            )
+
+    async with httpx.AsyncClient() as client:
+        await compute_and_store_activity_summary(client, activity_pool)
+
+    async def served() -> list[str]:
+        with patch.object(engine, "_pool", activity_pool), patch.object(engine, "_cache", None):
+            response = await engine.activity_summary(days=30)
+        return [i["summary_date"] for i in json.loads(bytes(response.body))["items"]]
+
+    assert len(await served()) == 2
+    async with activity_pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("SELECT count(*) FROM insights.activity_summary")
+        assert (await cursor.fetchone())[0] == 2  # the 120-day-old row is gone
+
+    async with activity_pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("UPDATE activity.consent_grants SET revoked_at = NOW() WHERE user_id = %s", (seed.users["veteran"],))
+    async with httpx.AsyncClient() as client:
+        await compute_and_store_activity_summary(client, activity_pool)
+
+    assert await served() == []

@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from insights import computations
 from insights.computations import (
     ACTIVITY_SUMMARY_DEFAULT_DAYS,
+    ACTIVITY_SUMMARY_MAX_DAYS,
     ACTIVITY_SUMMARY_TABLE,
     EVENT_TYPE_DIMENSION,
     POLICY_ID_DIMENSION,
@@ -212,6 +213,20 @@ async def test_both_reads_are_bounded_by_the_same_window(mock_pg_pool: MagicMock
 
 
 @pytest.mark.asyncio
+async def test_a_run_summarises_every_day_the_endpoint_can_serve(mock_pg_pool: MagicMock) -> None:
+    """F1: a shorter run leaves the older served days counting a subject who has since revoked."""
+    events = _reader([])
+    with (
+        patch.object(computations, "read_events", events),
+        patch.object(computations, "read_impressions", _reader([])),
+    ):
+        await compute_and_store_activity_summary(AsyncMock(), mock_pg_pool)
+
+    since, until = events.calls[0]["since"], events.calls[0]["until"]
+    assert (until - since).days == ACTIVITY_SUMMARY_MAX_DAYS == 90
+
+
+@pytest.mark.asyncio
 async def test_the_computation_never_fetches_from_the_catalog_api(mock_pg_pool: MagicMock) -> None:
     """The only computation whose input is the database, not the promoted contract."""
     client = AsyncMock()
@@ -240,10 +255,11 @@ async def test_the_window_is_replaced_transactionally(mock_pg_pool: MagicMock) -
     delete_index = next(i for i, s in enumerate(statements) if s.startswith("DELETE FROM insights.activity_summary"))
     insert_index = next(i for i, s in enumerate(statements) if s.startswith("INSERT INTO insights.activity_summary"))
     assert delete_index < insert_index
-    assert "WHERE summary_date >= %s AND summary_date < %s" in statements[delete_index]
+    # Everything before the end of the window goes, so a day older than it cannot outlive a revocation.
+    assert "WHERE summary_date < %s" in statements[delete_index]
 
-    since, until = activity_summary_window(7)
-    assert _executed(mock_pg_pool)[delete_index][1] == (since.date(), until.date())
+    _since, until = activity_summary_window(7)
+    assert _executed(mock_pg_pool)[delete_index][1] == (until.date(),)
     mock_pg_pool.connection().transaction.assert_called_with()
 
 
@@ -403,8 +419,9 @@ def test_the_endpoint_uses_cache_aside_within_one_generation(
     response = test_client_with_cache.get("/api/insights/activity-summary")
 
     assert response.status_code == 200
-    mock_cache.get.assert_awaited_once_with("insights:activity-summary:7", TEST_CACHE_GENERATION)
-    assert mock_cache.set.await_args.args[0] == "insights:activity-summary:7"
+    key = f"insights:activity-summary:7:{(datetime.now(UTC) - timedelta(days=6)).date().isoformat()}"
+    mock_cache.get.assert_awaited_once_with(key, TEST_CACHE_GENERATION)
+    assert mock_cache.set.await_args.args[0] == key
     assert mock_cache.set.await_args.args[2] == TEST_CACHE_GENERATION
 
 
@@ -427,7 +444,25 @@ def test_the_cache_key_separates_spans(test_client_with_cache: TestClient, mock_
     test_client_with_cache.get("/api/insights/activity-summary", params={"days": 30})
 
     keys = [call.args[0] for call in mock_cache.get.await_args_list]
-    assert keys == ["insights:activity-summary:3", "insights:activity-summary:30"]
+    assert [k.split(":")[2] for k in keys] == ["3", "30"]
+    assert keys[0] != keys[1]
+
+
+@pytest.mark.parametrize(
+    ("today", "cutoff"), [(datetime(2026, 12, 31, 23, 59, tzinfo=UTC), "2026-12-25"), (datetime(2027, 1, 1, 0, 1, tzinfo=UTC), "2026-12-26")]
+)
+def test_the_cache_key_carries_the_cutoff_date(
+    test_client_with_cache: TestClient, mock_cache: AsyncMock, mock_pg_pool: MagicMock, today: datetime, cutoff: str
+) -> None:
+    """F7: the window moves at UTC midnight, so an entry cached the day before is a different key."""
+    import insights.insights as module
+
+    mock_pg_pool.connection().cursor().fetchall.return_value = []
+    with patch.object(module, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = today
+        test_client_with_cache.get("/api/insights/activity-summary")
+
+    assert mock_cache.get.await_args.args[0] == f"insights:activity-summary:7:{cutoff}"
 
 
 def test_the_status_endpoint_reports_the_activity_summary(test_client: TestClient) -> None:

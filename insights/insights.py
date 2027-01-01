@@ -44,6 +44,7 @@ from insights import __version__
 from insights.cache import InsightsCache
 from insights.computations import (
     ACTIVITY_SUMMARY_DEFAULT_DAYS,
+    ACTIVITY_SUMMARY_MAX_DAYS,
     COMPUTATION_NAMES,
     KEPT_PREVIOUS,
     LABEL_LONGEVITY_STORED,
@@ -1018,7 +1019,7 @@ async def data_completeness() -> JSONResponse:
 
 
 @app.get("/api/insights/activity-summary")
-async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1, le=90)) -> JSONResponse:
+async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1, le=ACTIVITY_SUMMARY_MAX_DAYS)) -> JSONResponse:
     """Return consented first-party activity per day, by event type and by ranking policy.
 
     Reads only the precomputed summary. The raw `activity` tables are never touched on a
@@ -1029,7 +1030,9 @@ async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
     cutoff = (datetime.now(UTC) - timedelta(days=days - 1)).date()
-    cache_key = f"insights:activity-summary:{days}"
+    # The cutoff moves with the date, so the date is in the key: after UTC midnight an entry
+    # cached under yesterday's cutoff is no longer the answer for the same `days`.
+    cache_key = f"insights:activity-summary:{days}:{cutoff.isoformat()}"
     # Read the generation BEFORE the DB read — see insights/cache.py.
     generation = await _cache.generation() if _cache else 0
     if _cache:

@@ -1084,9 +1084,13 @@ async def compute_and_store_rarity(client: httpx.AsyncClient, pool: Any) -> int 
 # the pinned schema still declares it and keeps the SQL below agreeing with this name.
 ACTIVITY_SUMMARY_TABLE: Final = "insights.activity_summary"
 
-# Whole UTC days of activity each run summarises. Seven covers a week of daily runs with
-# enough overlap that one skipped cycle leaves no gap.
+# The span `/api/insights/activity-summary` serves when the caller names none.
 ACTIVITY_SUMMARY_DEFAULT_DAYS: Final = 7
+
+# The most days the endpoint will serve, and so the span EVERY run re-summarises and keeps.
+# A run that rewrote fewer days than the endpoint can serve would leave the older days counting
+# a subject who has since revoked consent, for good. Rows older than this span are deleted.
+ACTIVITY_SUMMARY_MAX_DAYS: Final = 90
 
 # The two groupings the summary carries, distinguished by the `dimension` column: events
 # grouped by type, impressions grouped by ranking policy.
@@ -1149,8 +1153,11 @@ def _activity_summary_rows(buckets: dict[tuple[date, str, str], _ActivityBucket]
     ]
 
 
-async def _store_activity_summary(pool: Any, since: date, until: date, rows: Iterable[tuple[Any, ...]]) -> None:
-    """Replace the summary rows covering ``[since, until)`` with ``rows``.
+async def _store_activity_summary(pool: Any, until: date, rows: Iterable[tuple[Any, ...]]) -> None:
+    """Replace the summary rows covering ``[since, until)`` with ``rows``, and drop every older row.
+
+    The window starts wherever the oldest summarised day is; rows before it fall outside what the endpoint serves and what any run recomputes, so
+    they could only go stale; they are deleted rather than kept.
 
     The window is rewritten even when it is empty, which is where this differs from the
     catalog-derived computations above: those keep the previous snapshot on an empty producer
@@ -1164,8 +1171,8 @@ async def _store_activity_summary(pool: Any, since: date, until: date, rows: Ite
         async with conn.transaction(), conn.cursor() as cursor:
             cursor = cast("Any", cursor)
             await cursor.execute(
-                "DELETE FROM insights.activity_summary WHERE summary_date >= %s AND summary_date < %s",
-                (since, until),
+                "DELETE FROM insights.activity_summary WHERE summary_date < %s",
+                (until,),
             )
             for row in rows:
                 await cursor.execute(
@@ -1179,7 +1186,7 @@ async def _store_activity_summary(pool: Any, since: date, until: date, rows: Ite
 
 
 @_record_lifecycle("activity_summary", "❌ Activity summary computation failed")
-async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: Any, days: int = ACTIVITY_SUMMARY_DEFAULT_DAYS) -> int:
+async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: Any, days: int = ACTIVITY_SUMMARY_MAX_DAYS) -> int:
     """Summarise consented first-party activity, so operators can see it flowing.
 
     Per day and event type, the number of events and the number of distinct subjects. Per
@@ -1193,7 +1200,8 @@ async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: An
             ``run_all_computations`` treat all ten computations identically.
         pool: The shared PostgreSQL pool. The ``activity`` and ``insights`` schemas live in
             the same database.
-        days: Whole UTC days to summarise, including today.
+        days: Whole UTC days to summarise, including today. Defaults to the most the
+            endpoint serves, so no served day outlives a consent revocation.
 
     Returns:
         The number of summary rows written.
@@ -1214,7 +1222,7 @@ async def compute_and_store_activity_summary(client: httpx.AsyncClient, pool: An
             bucket.candidate_sets.add(impression.candidate_set_id)
 
     rows = _activity_summary_rows(buckets)
-    await _store_activity_summary(pool, since.date(), until.date(), rows)
+    await _store_activity_summary(pool, until.date(), rows)
     logger.info("💾 Activity summary stored", count=len(rows), since=since.date().isoformat(), until=until.date().isoformat())
     return len(rows)
 
