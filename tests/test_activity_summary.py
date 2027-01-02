@@ -466,7 +466,7 @@ def test_the_cache_key_carries_the_cutoff_date(
 
 
 def test_the_status_endpoint_reports_the_activity_summary(test_client: TestClient) -> None:
-    """An operator sees whether the summary ran, alongside the other seven."""
+    """An operator sees whether the summary ran, alongside the other eleven."""
     response = test_client.get("/api/insights/status")
 
     reported = [status["insight_type"] for status in response.json()["statuses"]]

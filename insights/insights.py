@@ -55,7 +55,13 @@ from insights.computations import (
     mark_interrupted_runs,
     run_all_computations,
 )
-from insights.config import InsightsConfig
+from insights.config import (
+    DEFAULT_DATABASE_PROBE_TIMEOUT_S,
+    DEFAULT_READ_DEADLINE_S,
+    DEFAULT_RETRY_BACKOFF_S,
+    DEFAULT_RUNNING_STALE_AFTER_S,
+    InsightsConfig,
+)
 from insights.models import (
     ActivitySummaryItem,
     AnniversaryItem,
@@ -72,7 +78,7 @@ from insights.style_atlas_read import read_style_atlas, read_style_cotags
 
 if TYPE_CHECKING:
     import concurrent.futures
-    from collections.abc import Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -128,7 +134,7 @@ def api_docs_urls(value: str | None) -> ApiDocsUrls:
 # A run still marked "running" after this long is reported as "stale". The longest computation (release
 # rarity) runs a little over an hour, so six hours leaves room without letting a lost run pose as live.
 # A restart marks such runs "interrupted" at once; this covers an engine that has not restarted.
-RUNNING_STALE_AFTER_S = float(os.getenv("INSIGHTS_RUNNING_STALE_AFTER_S", "21600"))
+RUNNING_STALE_AFTER_S = DEFAULT_RUNNING_STALE_AFTER_S  # INSIGHTS_RUNNING_STALE_AFTER_S, applied by the lifespan (see _apply_timings)
 
 _config: InsightsConfig | None = None
 _pool: AsyncPostgreSQLPool | None = None
@@ -142,13 +148,13 @@ _scheduler_task: asyncio.Task[None] | None = None
 _last_computation: datetime | None = None
 _failed_computations: list[str] = []
 # Failed computations are re-run after this long, doubling up to the cap, within the interval.
-RETRY_BACKOFF_BASE_S = float(os.getenv("INSIGHTS_RETRY_BACKOFF_S", "60"))
+RETRY_BACKOFF_BASE_S = DEFAULT_RETRY_BACKOFF_S  # INSIGHTS_RETRY_BACKOFF_S, applied by the lifespan
 RETRY_BACKOFF_MAX_S = 900.0
 
 
 # Readiness: each probe checks out a pooled connection and runs one query, bounded so a vanished
 # server cannot hold the probe past the container healthcheck's own 5 s read timeout.
-DATABASE_PROBE_TIMEOUT_S = float(os.getenv("INSIGHTS_DATABASE_PROBE_TIMEOUT_S", "3"))
+DATABASE_PROBE_TIMEOUT_S = DEFAULT_DATABASE_PROBE_TIMEOUT_S  # INSIGHTS_DATABASE_PROBE_TIMEOUT_S, applied by the lifespan
 # The insights tables the read endpoints query. database-schema creates them; until it has, every
 # read would fail, so the service is not ready. Checked once, then only liveness is probed.
 REQUIRED_TABLES: tuple[str, ...] = (
@@ -186,6 +192,11 @@ _database_error: str | None = _NOT_CONNECTED
 _database_detail: str | None = None
 _probe_lock = threading.Lock()
 _probe_future: concurrent.futures.Future[str | None] | None = None
+# The one probe task in flight, and when it started (loop time). See _probe_database.
+_probe_task: asyncio.Task[str | None] | None = None
+_probe_started = 0.0
+# A probe that has used its ``DATABASE_PROBE_TIMEOUT_S`` is given this long to wind down before callers stop waiting for it.
+PROBE_GRACE_S = 0.5
 
 # Errors meaning PostgreSQL cannot serve a read right now (down, unreachable, pool circuit open, or
 # the insights schema not created yet), as opposed to a bug in a query.
@@ -239,17 +250,12 @@ async def _require_insights_schema(pool: AsyncPostgreSQLPool, database: str) -> 
         raise StartupError(_schema_missing_message(database, missing))
 
 
-async def _probe_database() -> str | None:
-    """Return None when PostgreSQL answers and the insights schema is present, else a ``database_error`` code.
-
-    The detail behind a code is logged when it changes, never returned.
-    """
-    global _schema_verified, _database_error, _database_detail
+async def _probe_database_once() -> tuple[str | None, str | None]:
+    """Ask PostgreSQL once; return ``(database_error, detail)``, with ``database_error`` None when it answered."""
+    global _schema_verified
     pool = _pool
     if pool is None:
-        return _NOT_CONNECTED
-    error: str | None = None
-    detail: str | None = None
+        return _NOT_CONNECTED, None
     try:
         async with asyncio.timeout(DATABASE_PROBE_TIMEOUT_S), pool.connection() as conn, conn.cursor() as cursor:
             cursor = cast("Any", cursor)
@@ -259,16 +265,18 @@ async def _probe_database() -> str | None:
             else:
                 missing = await _missing_tables(cursor)
                 if missing:
-                    error = _SCHEMA_MISSING
-                    detail = "missing " + ", ".join(f"insights.{table}" for table in missing)
-                else:
-                    _schema_verified = True
+                    return _SCHEMA_MISSING, "missing " + ", ".join(f"insights.{table}" for table in missing)
+                _schema_verified = True
     except TimeoutError:
-        error = _TIMEOUT
-        detail = f"no answer within {DATABASE_PROBE_TIMEOUT_S:g}s"
+        return _TIMEOUT, f"no answer within {DATABASE_PROBE_TIMEOUT_S:g}s"
     except Exception as exc:
-        error = _UNAVAILABLE
-        detail = describe_exception(exc)
+        return _UNAVAILABLE, describe_exception(exc)
+    return None, None
+
+
+def _record_probe(error: str | None, detail: str | None) -> str | None:
+    """Remember the latest probe result and log it when it changed."""
+    global _database_error, _database_detail
     if (error, detail) != (_database_error, _database_detail):
         if error is None:
             logger.info("✅ PostgreSQL ready")
@@ -276,6 +284,37 @@ async def _probe_database() -> str | None:
             logger.warning("⚠️ PostgreSQL not ready", database_error=error, detail=detail)
     _database_error, _database_detail = error, detail
     return error
+
+
+async def _run_probe() -> str | None:
+    result = await _probe_database_once()
+    return _record_probe(*result)
+
+
+async def _probe_database() -> str | None:
+    """Return None when PostgreSQL answers and the insights schema is present, else a ``database_error`` code.
+
+    The detail behind a code is logged when it changes, never returned. The answer is bounded by
+    ``DATABASE_PROBE_TIMEOUT_S`` (plus a short grace) whatever the driver is doing: the probe runs as its
+    own task, and when the time is up this stops waiting for it rather than for the driver's cleanup
+    of a query it cancelled, which can take minutes against a server that accepted the connection and
+    never answers. One probe runs at a time and callers share it; while a timed-out one is still
+    cleaning up, callers are told ``timeout`` at once and no second probe (or connection) is started.
+    """
+    global _probe_task, _probe_started
+    if _pool is None:
+        return _record_probe(_NOT_CONNECTED, None)
+    loop_time = asyncio.get_running_loop().time
+    task = _probe_task
+    if task is None or task.done():
+        task = _probe_task = asyncio.create_task(_run_probe(), name="insights-database-probe")
+        _probe_started = loop_time()
+    budget = _probe_started + DATABASE_PROBE_TIMEOUT_S + PROBE_GRACE_S - loop_time()
+    if budget > 0:
+        done, _ = await asyncio.wait({task}, timeout=budget)
+        if task in done:
+            return task.result()
+    return _record_probe(_TIMEOUT, f"no answer within {DATABASE_PROBE_TIMEOUT_S:g}s")
 
 
 def _probe_database_from_thread() -> str | None:
@@ -321,6 +360,9 @@ def _health_data(database_error: str | None) -> dict[str, Any]:
         # Set only by a cycle in which every computation succeeded.
         "last_computation": _last_computation.isoformat() if _last_computation else None,
         "failed_computations": list(_failed_computations),
+        # on, bypassed (Valkey is not answering or a generation bump is owed) or off (no Valkey client).
+        # Informational only: reads are correct without the cache, so it never changes ``status``.
+        "cache": _cache.state if _cache else "off",
     }
 
 
@@ -706,8 +748,14 @@ def _initialize_http_client(config: InsightsConfig) -> httpx.AsyncClient:
 
 
 async def _initialize_cache(config: InsightsConfig) -> tuple[aiovalkey.Valkey | None, InsightsCache | None]:
-    """Connect Valkey, closing a partially connected client on degradation."""
-    valkey_client: aiovalkey.Valkey | None = None
+    """Build the Valkey cache. A Valkey that does not answer now is retried in the background, not given up on.
+
+    The client connects lazily, so it is kept whether or not Valkey answers at startup. Retiring the
+    previous generation is the first thing the cache does; when it fails the bump is owed, the cache is
+    bypassed, and the same background retry that makes good any failed bump brings caching back once
+    Valkey answers (a start-order race of seconds then costs seconds, not the life of the process).
+    Only a client that cannot be built at all (an unusable URL) leaves caching off.
+    """
     try:
         valkey_client = await aiovalkey.from_url(
             config.valkey_url,
@@ -715,23 +763,25 @@ async def _initialize_cache(config: InsightsConfig) -> tuple[aiovalkey.Valkey | 
             socket_timeout=VALKEY_SOCKET_TIMEOUT_S,
             socket_connect_timeout=VALKEY_SOCKET_TIMEOUT_S,
         )
-        await valkey_client.ping()
-        cache = InsightsCache(valkey_client, ttl_seconds=config.schedule_hours * 3600)
+    except Exception as error:
+        logger.warning("⚠️ Valkey unavailable — caching disabled, falling back to PostgreSQL", error=describe_exception(error))
+        return None, None
+    cache = InsightsCache(valkey_client, ttl_seconds=config.schedule_hours * 3600)
+    # A bump owed by a previous process died with it, and that process may have committed
+    # rows its cached answers predate. Start in a fresh generation; a failure here is owed
+    # and retried like any other (the cache is bypassed until it succeeds).
+    if await cache.invalidate_all():
         logger.info("✅ Valkey cache initialized", ttl_hours=config.schedule_hours)
         if config.valkey_legacy_keys == "migrate":
-            await cache.purge_legacy_keys()
-        # A bump owed by a previous process died with it, and that process may have committed
-        # rows its cached answers predate. Start in a fresh generation; a failure here is owed
-        # and retried like any other (the cache is bypassed until it succeeds).
-        await cache.invalidate_all()
-        return valkey_client, cache
-    except Exception:
-        logger.warning("⚠️ Valkey unavailable — caching disabled, falling back to PostgreSQL")
-        # from_url() is lazy, so a failed ping may still leave a live connection pool.
-        if valkey_client is not None:
-            with contextlib.suppress(Exception):
-                await valkey_client.aclose()
-        return None, None
+            try:
+                await cache.purge_legacy_keys()
+            except Exception as error:
+                logger.warning("⚠️ Could not purge legacy cache keys; they stay until the next restart", error=describe_exception(error))
+    else:
+        logger.warning(
+            "⚠️ Valkey unavailable — caching is off and reads fall back to PostgreSQL; retrying in the background, health shows cache=bypassed until it answers"
+        )
+    return valkey_client, cache
 
 
 async def _shutdown_runtime(
@@ -760,10 +810,19 @@ async def _shutdown_runtime(
     shutdown_telemetry()
 
 
+def _apply_timings(config: InsightsConfig) -> None:
+    """Take the four time settings from the validated configuration (they are parsed there, not at import)."""
+    global DATABASE_PROBE_TIMEOUT_S, READ_DEADLINE_S, RUNNING_STALE_AFTER_S, RETRY_BACKOFF_BASE_S
+    DATABASE_PROBE_TIMEOUT_S = config.database_probe_timeout_s
+    READ_DEADLINE_S = config.read_deadline_s
+    RUNNING_STALE_AFTER_S = config.running_stale_after_s
+    RETRY_BACKOFF_BASE_S = config.retry_backoff_s
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Manage service lifecycle — connect to databases and start scheduler."""
-    global _config, _pool, _http_client, _valkey, _cache, _scheduler_task, _loop, _schema_verified, _database_error, _database_detail
+    global _config, _pool, _http_client, _valkey, _cache, _scheduler_task, _loop, _schema_verified, _database_error, _database_detail, _probe_task
 
     setup_logging(SERVICE_NAME, log_file=Path(f"/logs/{SERVICE_NAME}.log"))
     setup_telemetry(SERVICE_NAME)
@@ -773,9 +832,15 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     start_event_loop_monitor()
     logger.info("🚀 Analytics engine starting...")
 
-    _config = InsightsConfig.from_env()
+    try:
+        _config = InsightsConfig.from_env()
+    except ValueError as error:
+        logger.critical(f"❌ Analytics engine cannot start: {error}")
+        raise StartupError(str(error)) from error
+    _apply_timings(_config)
     _loop = asyncio.get_running_loop()
     _schema_verified = False
+    _probe_task = None
     _database_error, _database_detail = _NOT_CONNECTED, None
 
     health_srv = HealthServer(INSIGHTS_HEALTH_PORT, get_health_data)
@@ -844,6 +909,44 @@ for _error in DATABASE_UNAVAILABLE_ERRORS:
     app.add_exception_handler(_error, database_unavailable)
 
 
+# One overall deadline for a read that needs PostgreSQL: the pool's connection retries and a query the
+# server never answers would otherwise hold a request for 16 to 20 s or more, long past what a caller
+# (catalog-api's proxy) waits. It covers the cache lookup too, which has its own much shorter bounds.
+READ_DEADLINE_S = DEFAULT_READ_DEADLINE_S  # INSIGHTS_READ_DEADLINE_S, applied by the lifespan
+
+
+def _settled(task: asyncio.Future[Any]) -> None:
+    """Retrieve a finished abandoned task's outcome so nothing logs it as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+def within_read_deadline(handler: Callable[..., Awaitable[JSONResponse]]) -> Callable[..., Awaitable[JSONResponse]]:
+    """Answer 503 ``Database unavailable`` when ``handler`` has not finished within ``READ_DEADLINE_S``.
+
+    The handler runs as its own task and the request stops waiting for it when the time is up,
+    whatever cleanup the driver still has to do for the query it cancels.
+    """
+
+    @functools.wraps(handler)
+    async def bounded(*args: Any, **kwargs: Any) -> JSONResponse:
+        task = asyncio.ensure_future(handler(*args, **kwargs))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=READ_DEADLINE_S)
+        except asyncio.CancelledError:  # the client went away
+            task.cancel()
+            task.add_done_callback(_settled)
+            raise
+        if task in done:
+            return task.result()
+        task.cancel()
+        task.add_done_callback(_settled)
+        logger.warning("⚠️ Read failed: PostgreSQL did not answer in time", handler=handler.__name__, deadline_s=READ_DEADLINE_S)
+        return JSONResponse(content={"error": "Database unavailable"}, status_code=503)
+
+    return bounded
+
+
 class ExplainedStartupFailureMiddleware:
     """Pure ASGI middleware: a :class:`StartupError` reaches the server without its traceback.
 
@@ -894,6 +997,7 @@ def _computed_at(stamps: Iterable[datetime]) -> str | None:
 
 
 @app.get("/api/insights/top-artists")
+@within_read_deadline
 async def top_artists(
     limit: int = Query(TOP_ARTISTS_STORED, ge=1, le=TOP_ARTISTS_STORED),
 ) -> JSONResponse:
@@ -928,6 +1032,7 @@ async def top_artists(
 
 
 @app.get("/api/insights/genre-trends")
+@within_read_deadline
 async def genre_trends(genre: str = Query(...)) -> JSONResponse:
     """Return release count per decade for a specific genre (precomputed)."""
     if not _pool:
@@ -974,6 +1079,7 @@ async def genre_trends(genre: str = Query(...)) -> JSONResponse:
 
 
 @app.get("/api/insights/label-longevity")
+@within_read_deadline
 async def label_longevity(
     limit: int = Query(LABEL_LONGEVITY_STORED, ge=1, le=LABEL_LONGEVITY_STORED),
     include_placeholders: bool = Query(False),
@@ -1057,6 +1163,7 @@ def _trim_trailing_placeholders(rows: list[Any], limit: int) -> list[Any]:
 
 
 @app.get("/api/insights/release-rarity")
+@within_read_deadline
 async def release_rarity(limit: int = Query(50, ge=1, le=500)) -> JSONResponse:
     """Return releases ranked by rarity score (precomputed)."""
     if not _pool:
@@ -1110,6 +1217,7 @@ async def release_rarity(limit: int = Query(50, ge=1, le=500)) -> JSONResponse:
 
 
 @app.get("/api/insights/this-month")
+@within_read_deadline
 async def this_month() -> JSONResponse:
     """Return releases with notable anniversaries this calendar month (precomputed)."""
     if not _pool:
@@ -1154,6 +1262,7 @@ async def this_month() -> JSONResponse:
 
 
 @app.get("/api/insights/data-completeness")
+@within_read_deadline
 async def data_completeness() -> JSONResponse:
     """Return data completeness scores per entity type (precomputed)."""
     if not _pool:
@@ -1195,6 +1304,7 @@ async def data_completeness() -> JSONResponse:
 
 
 @app.get("/api/insights/activity-summary")
+@within_read_deadline
 async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1, le=ACTIVITY_SUMMARY_MAX_DAYS)) -> JSONResponse:
     """Return consented first-party activity per day, by event type and by ranking policy.
 
@@ -1245,6 +1355,7 @@ async def activity_summary(days: int = Query(ACTIVITY_SUMMARY_DEFAULT_DAYS, ge=1
 
 
 @app.get("/api/insights/style-atlas")
+@within_read_deadline
 async def style_atlas() -> JSONResponse:
     """Return the latest month's Genre Atlas: sectors, style and ghost nodes, lifecycles, and landmark masters.
 
@@ -1272,6 +1383,7 @@ async def style_atlas() -> JSONResponse:
 
 
 @app.get("/api/insights/style-atlas/cotags")
+@within_read_deadline
 async def style_atlas_cotags(style: str = Query(...)) -> JSONResponse:
     """Return the styles that most often share releases with ``style``, ranked 1 to 25.
 
@@ -1302,6 +1414,7 @@ async def style_atlas_cotags(style: str = Query(...)) -> JSONResponse:
 
 
 @app.get("/api/insights/status")
+@within_read_deadline
 async def computation_status() -> JSONResponse:
     """Return the latest computation status for each insight type."""
     if not _pool:

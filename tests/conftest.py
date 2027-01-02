@@ -34,6 +34,15 @@ def _default_valkey_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VALKEY_LEGACY_KEYS", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _restore_engine_timings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lifespan applies the four time settings to module globals; give every test the defaults back."""
+    import insights.insights as engine
+
+    for name in ("DATABASE_PROBE_TIMEOUT_S", "READ_DEADLINE_S", "RUNNING_STALE_AFTER_S", "RETRY_BACKOFF_BASE_S"):
+        monkeypatch.setattr(engine, name, getattr(engine, name))
+
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 

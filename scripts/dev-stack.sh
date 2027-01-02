@@ -43,6 +43,19 @@ require_image() {
     fi
 }
 
+# Run a container; when Docker refuses (most often because the published port is taken), say which
+# setting picks that port instead of leaving only Docker's own message.
+start_container() {
+    local setting="$1" port="$2"
+    shift 2
+    local output
+    if ! output="$(docker run --detach --rm "$@" 2>&1)"; then
+        printf '%s\n' "${output}" >&2
+        echo "dev-up: could not start the container; if port ${port} is in use, change ${setting} in .env (copy .env.example to .env first) and run just dev-up again" >&2
+        exit 1
+    fi
+}
+
 container_running() {
     [[ "$(docker container inspect --format '{{.State.Running}}' "$1" 2>/dev/null || true)" == true ]]
 }
@@ -65,23 +78,23 @@ up() {
     mkdir -p "${state_dir}"
 
     if ! container_running "${postgres_container}"; then
-        docker run --detach --rm \
+        start_container "the port in POSTGRES_HOST" "${postgres_port}" \
             --name "${postgres_container}" \
             --publish "127.0.0.1:${postgres_port}:5432" \
             --env "POSTGRES_USER=${POSTGRES_USERNAME}" \
             --env "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}" \
             --env "POSTGRES_DB=${POSTGRES_DATABASE}" \
-            "${postgres_image}" >/dev/null
+            "${postgres_image}"
     fi
     if ! container_running "${valkey_container}"; then
         local valkey_args=()
         if [[ -n "${VALKEY_PASSWORD:-}" ]]; then
             valkey_args=(valkey-server --requirepass "${VALKEY_PASSWORD}")
         fi
-        docker run --detach --rm \
+        start_container "VALKEY_PORT" "${VALKEY_PORT}" \
             --name "${valkey_container}" \
             --publish "127.0.0.1:${VALKEY_PORT}:6379" \
-            "${valkey_image}" ${valkey_args[@]+"${valkey_args[@]}"} >/dev/null
+            "${valkey_image}" ${valkey_args[@]+"${valkey_args[@]}"}
     fi
 
     local ready=false
@@ -112,7 +125,7 @@ up() {
     done
     if ! stub_answers; then
         cat "${stub_log}" >&2
-        echo "dev-up: the stub catalog did not answer on ${API_BASE_URL}" >&2
+        echo "dev-up: the stub catalog did not answer on ${API_BASE_URL}; if its port is in use, change the port in API_BASE_URL in .env" >&2
         exit 1
     fi
 

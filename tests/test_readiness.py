@@ -87,6 +87,7 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], None]:
     monkeypatch.setattr(module, "_database_error", module._NOT_CONNECTED)
     monkeypatch.setattr(module, "_database_detail", None)
     monkeypatch.setattr(module, "_probe_future", None)
+    monkeypatch.setattr(module, "_probe_task", None)
     monkeypatch.setattr(module, "_loop", None)
     monkeypatch.setattr(module, "_http_client", AsyncMock(spec=httpx.AsyncClient))
     monkeypatch.setattr(module, "_cache", None)
