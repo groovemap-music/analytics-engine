@@ -35,7 +35,7 @@ class LifespanPool(FakePool):
 
 
 def _config() -> MagicMock:
-    config = MagicMock()
+    config = MagicMock(database_probe_timeout_s=3.0, read_deadline_s=5.0, running_stale_after_s=21600.0, retry_backoff_s=60.0)
     config.postgres_host = "localhost:5432"
     config.postgres_database = "groovemap"
     config.postgres_username = "user"

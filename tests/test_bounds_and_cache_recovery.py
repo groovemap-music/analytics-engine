@@ -252,3 +252,73 @@ class TestBadConfigurationIsOneStartupLine:
         criticals = [entry for entry in logs if entry["log_level"] == "critical"]
         assert len(criticals) == 1
         assert "INSIGHTS_SCHEDULE_HOURS" in criticals[0]["event"]
+
+
+class TestTimeSettings:
+    """The four time settings are parsed with the rest of the configuration, so a bad one stops the start with one line."""
+
+    NAMES = (
+        "INSIGHTS_DATABASE_PROBE_TIMEOUT_S",
+        "INSIGHTS_READ_DEADLINE_S",
+        "INSIGHTS_RUNNING_STALE_AFTER_S",
+        "INSIGHTS_RETRY_BACKOFF_S",
+    )
+
+    @pytest.fixture(autouse=True)
+    def _base_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name, value in {"POSTGRES_HOST": "db:5432", "POSTGRES_USERNAME": "u", "POSTGRES_PASSWORD": "p", "POSTGRES_DATABASE": "d"}.items():
+            monkeypatch.setenv(name, value)
+        for name in self.NAMES:
+            monkeypatch.delenv(name, raising=False)
+
+    def test_defaults(self) -> None:
+        config = InsightsConfig.from_env()
+        assert (config.database_probe_timeout_s, config.read_deadline_s, config.running_stale_after_s, config.retry_backoff_s) == (
+            3.0,
+            5.0,
+            21600.0,
+            60.0,
+        )
+
+    def test_values_are_taken(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("INSIGHTS_READ_DEADLINE_S", " 7.5 ")
+        monkeypatch.setenv("INSIGHTS_RETRY_BACKOFF_S", "1")
+        config = InsightsConfig.from_env()
+        assert (config.read_deadline_s, config.retry_backoff_s) == (7.5, 1.0)
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("bad", ["abc", "0", "-1", "nan", "inf", "-inf", "0.0", "1e999"])
+    def test_a_bad_value_is_refused(self, monkeypatch: pytest.MonkeyPatch, name: str, bad: str) -> None:
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(ValueError, match=name):
+            InsightsConfig.from_env()
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_blank_is_the_default(self, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        monkeypatch.setenv(name, "  ")
+        InsightsConfig.from_env()
+
+    @pytest.mark.asyncio
+    async def test_the_lifespan_applies_them_and_a_bad_one_is_a_startup_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from fastapi import FastAPI
+
+        monkeypatch.setenv("INSIGHTS_READ_DEADLINE_S", "abc")
+        with (
+            patch.object(module, "setup_logging"),
+            patch.object(module, "setup_telemetry"),
+            patch.object(module, "instrument_fastapi_app"),
+            patch.object(module, "instrument_httpx"),
+            patch.object(module, "start_event_loop_monitor"),
+            pytest.raises(module.StartupError, match="INSIGHTS_READ_DEADLINE_S"),
+        ):
+            async with module.lifespan(FastAPI()):
+                pass  # pragma: no cover
+
+    def test_apply_timings_sets_the_module_values(self) -> None:
+        module._apply_timings(SimpleNamespace(database_probe_timeout_s=1.5, read_deadline_s=2.5, running_stale_after_s=3.5, retry_backoff_s=4.5))  # type: ignore[arg-type]
+        assert (module.DATABASE_PROBE_TIMEOUT_S, module.READ_DEADLINE_S, module.RUNNING_STALE_AFTER_S, module.RETRY_BACKOFF_BASE_S) == (
+            1.5,
+            2.5,
+            3.5,
+            4.5,
+        )

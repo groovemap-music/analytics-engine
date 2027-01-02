@@ -100,6 +100,9 @@ class TestReadApiExposure:
         assert client.get("/openapi.json").status_code == 200
 
 
+_TIMINGS = {"database_probe_timeout_s": 3.0, "read_deadline_s": 5.0, "running_stale_after_s": 21600.0, "retry_backoff_s": 60.0}
+
+
 class TestTopArtistsEndpoint:
     def test_returns_200(self, test_client: TestClient) -> None:
         response = test_client.get("/api/insights/top-artists")
@@ -748,7 +751,7 @@ class TestLifespan:
         mock_cache.invalidate_all = AsyncMock(return_value=True)
         mock_cache.aclose = AsyncMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -808,7 +811,7 @@ class TestLifespan:
 
         mock_health_srv = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -883,7 +886,7 @@ class TestLifespan:
 
         mock_health_srv = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -957,7 +960,7 @@ class TestLifespan:
 
         mock_health_srv = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -1008,7 +1011,7 @@ class TestLifespan:
 
         mock_cache = AsyncMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "postgres"  # Use the default PostgreSQL port.
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -1060,7 +1063,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -1113,7 +1116,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -1164,7 +1167,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"
@@ -1223,7 +1226,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_config = MagicMock()
+        mock_config = MagicMock(**_TIMINGS)
         mock_config.postgres_host = "localhost:5432"
         mock_config.postgres_database = "test"
         mock_config.postgres_username = "user"

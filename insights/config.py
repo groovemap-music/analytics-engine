@@ -1,5 +1,6 @@
 """Configuration for the GrooveMap analytics engine."""
 
+import math
 from dataclasses import dataclass, field
 from os import getenv
 from typing import cast
@@ -76,6 +77,30 @@ def parse_milestone_years(value: str | None) -> tuple[int, ...]:
     return tuple(sorted(years))
 
 
+DEFAULT_DATABASE_PROBE_TIMEOUT_S = 3.0
+DEFAULT_READ_DEADLINE_S = 5.0
+DEFAULT_RUNNING_STALE_AFTER_S = 21600.0
+DEFAULT_RETRY_BACKOFF_S = 60.0
+
+
+def parse_positive_seconds(name: str, value: str | None, default: float) -> float:
+    """Parse a time setting in seconds: a finite number above 0. Unset or blank means ``default``.
+
+    Text, zero, a negative number, ``nan`` and ``inf`` are refused rather than replaced or accepted:
+    a zero or ``nan`` deadline would fail every read or probe, and ``inf`` would never time out.
+    """
+    text = (value or "").strip()
+    if not text:
+        return default
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{name} must be a number of seconds above 0, got {text!r}")
+    return seconds
+
+
 def parse_computations(value: str | None) -> tuple[str, ...]:
     """Parse ``INSIGHTS_COMPUTATIONS``, the comma-separated computations the scheduler runs.
 
@@ -112,6 +137,10 @@ class InsightsConfig:
     computations: tuple[str, ...] = COMPUTATION_NAMES
     milestone_years: tuple[int, ...] = DEFAULT_MILESTONE_YEARS
     internal_secret: str | None = field(default=None, repr=False)
+    database_probe_timeout_s: float = DEFAULT_DATABASE_PROBE_TIMEOUT_S
+    read_deadline_s: float = DEFAULT_READ_DEADLINE_S
+    running_stale_after_s: float = DEFAULT_RUNNING_STALE_AFTER_S
+    retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S
 
     @classmethod
     def from_env(cls) -> InsightsConfig:
@@ -152,4 +181,12 @@ class InsightsConfig:
             computations=parse_computations(getenv("INSIGHTS_COMPUTATIONS")),
             milestone_years=parse_milestone_years(getenv("INSIGHTS_MILESTONE_YEARS")),
             internal_secret=get_secret("INSIGHTS_INTERNAL_SECRET") or None,
+            database_probe_timeout_s=parse_positive_seconds(
+                "INSIGHTS_DATABASE_PROBE_TIMEOUT_S", getenv("INSIGHTS_DATABASE_PROBE_TIMEOUT_S"), DEFAULT_DATABASE_PROBE_TIMEOUT_S
+            ),
+            read_deadline_s=parse_positive_seconds("INSIGHTS_READ_DEADLINE_S", getenv("INSIGHTS_READ_DEADLINE_S"), DEFAULT_READ_DEADLINE_S),
+            running_stale_after_s=parse_positive_seconds(
+                "INSIGHTS_RUNNING_STALE_AFTER_S", getenv("INSIGHTS_RUNNING_STALE_AFTER_S"), DEFAULT_RUNNING_STALE_AFTER_S
+            ),
+            retry_backoff_s=parse_positive_seconds("INSIGHTS_RETRY_BACKOFF_S", getenv("INSIGHTS_RETRY_BACKOFF_S"), DEFAULT_RETRY_BACKOFF_S),
         )

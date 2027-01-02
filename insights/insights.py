@@ -55,7 +55,13 @@ from insights.computations import (
     mark_interrupted_runs,
     run_all_computations,
 )
-from insights.config import InsightsConfig
+from insights.config import (
+    DEFAULT_DATABASE_PROBE_TIMEOUT_S,
+    DEFAULT_READ_DEADLINE_S,
+    DEFAULT_RETRY_BACKOFF_S,
+    DEFAULT_RUNNING_STALE_AFTER_S,
+    InsightsConfig,
+)
 from insights.models import (
     ActivitySummaryItem,
     AnniversaryItem,
@@ -128,7 +134,7 @@ def api_docs_urls(value: str | None) -> ApiDocsUrls:
 # A run still marked "running" after this long is reported as "stale". The longest computation (release
 # rarity) runs a little over an hour, so six hours leaves room without letting a lost run pose as live.
 # A restart marks such runs "interrupted" at once; this covers an engine that has not restarted.
-RUNNING_STALE_AFTER_S = float(os.getenv("INSIGHTS_RUNNING_STALE_AFTER_S", "21600"))
+RUNNING_STALE_AFTER_S = DEFAULT_RUNNING_STALE_AFTER_S  # INSIGHTS_RUNNING_STALE_AFTER_S, applied by the lifespan (see _apply_timings)
 
 _config: InsightsConfig | None = None
 _pool: AsyncPostgreSQLPool | None = None
@@ -142,13 +148,13 @@ _scheduler_task: asyncio.Task[None] | None = None
 _last_computation: datetime | None = None
 _failed_computations: list[str] = []
 # Failed computations are re-run after this long, doubling up to the cap, within the interval.
-RETRY_BACKOFF_BASE_S = float(os.getenv("INSIGHTS_RETRY_BACKOFF_S", "60"))
+RETRY_BACKOFF_BASE_S = DEFAULT_RETRY_BACKOFF_S  # INSIGHTS_RETRY_BACKOFF_S, applied by the lifespan
 RETRY_BACKOFF_MAX_S = 900.0
 
 
 # Readiness: each probe checks out a pooled connection and runs one query, bounded so a vanished
 # server cannot hold the probe past the container healthcheck's own 5 s read timeout.
-DATABASE_PROBE_TIMEOUT_S = float(os.getenv("INSIGHTS_DATABASE_PROBE_TIMEOUT_S", "3"))
+DATABASE_PROBE_TIMEOUT_S = DEFAULT_DATABASE_PROBE_TIMEOUT_S  # INSIGHTS_DATABASE_PROBE_TIMEOUT_S, applied by the lifespan
 # The insights tables the read endpoints query. database-schema creates them; until it has, every
 # read would fail, so the service is not ready. Checked once, then only liveness is probed.
 REQUIRED_TABLES: tuple[str, ...] = (
@@ -804,6 +810,15 @@ async def _shutdown_runtime(
     shutdown_telemetry()
 
 
+def _apply_timings(config: InsightsConfig) -> None:
+    """Take the four time settings from the validated configuration (they are parsed there, not at import)."""
+    global DATABASE_PROBE_TIMEOUT_S, READ_DEADLINE_S, RUNNING_STALE_AFTER_S, RETRY_BACKOFF_BASE_S
+    DATABASE_PROBE_TIMEOUT_S = config.database_probe_timeout_s
+    READ_DEADLINE_S = config.read_deadline_s
+    RUNNING_STALE_AFTER_S = config.running_stale_after_s
+    RETRY_BACKOFF_BASE_S = config.retry_backoff_s
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Manage service lifecycle — connect to databases and start scheduler."""
@@ -822,6 +837,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     except ValueError as error:
         logger.critical(f"❌ Analytics engine cannot start: {error}")
         raise StartupError(str(error)) from error
+    _apply_timings(_config)
     _loop = asyncio.get_running_loop()
     _schema_verified = False
     _probe_task = None
@@ -896,7 +912,7 @@ for _error in DATABASE_UNAVAILABLE_ERRORS:
 # One overall deadline for a read that needs PostgreSQL: the pool's connection retries and a query the
 # server never answers would otherwise hold a request for 16 to 20 s or more, long past what a caller
 # (catalog-api's proxy) waits. It covers the cache lookup too, which has its own much shorter bounds.
-READ_DEADLINE_S = float(os.getenv("INSIGHTS_READ_DEADLINE_S", "5"))
+READ_DEADLINE_S = DEFAULT_READ_DEADLINE_S  # INSIGHTS_READ_DEADLINE_S, applied by the lifespan
 
 
 def _settled(task: asyncio.Future[Any]) -> None:
