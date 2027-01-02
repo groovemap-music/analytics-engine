@@ -744,7 +744,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_cache = MagicMock()
+        mock_cache = AsyncMock()
         mock_cache.invalidate_all = AsyncMock(return_value=True)
         mock_cache.aclose = AsyncMock()
 
@@ -1006,7 +1006,7 @@ class TestLifespan:
         mock_health_srv.start_background = MagicMock()
         mock_health_srv.stop = MagicMock()
 
-        mock_cache = MagicMock()
+        mock_cache = AsyncMock()
 
         mock_config = MagicMock()
         mock_config.postgres_host = "postgres"  # Use the default PostgreSQL port.
@@ -1029,7 +1029,7 @@ class TestLifespan:
             patch.object(_module, "HealthServer", return_value=mock_health_srv),
             patch.object(_module, "AsyncPostgreSQLPool", return_value=mock_pool) as mock_pool_cls,
             patch("httpx.AsyncClient", return_value=mock_http_client),
-            patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=MagicMock()),
+            patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=AsyncMock()),
             patch.object(_module, "InsightsCache", return_value=mock_cache),
             patch.object(_module, "_scheduler_loop", side_effect=fake_scheduler),
         ):
@@ -1082,8 +1082,8 @@ class TestLifespan:
             patch.object(_module, "HealthServer", return_value=mock_health_srv),
             patch.object(_module, "AsyncPostgreSQLPool", return_value=mock_pool),
             patch("httpx.AsyncClient", return_value=mock_http_client) as mock_client_cls,
-            patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=MagicMock()),
-            patch.object(_module, "InsightsCache", return_value=MagicMock()),
+            patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=AsyncMock()),
+            patch.object(_module, "InsightsCache", return_value=AsyncMock()),
             patch.object(_module, "_scheduler_loop", side_effect=fake_scheduler),
             patch.object(_module.logger, "warning") as mock_warning,
         ):
@@ -1145,12 +1145,10 @@ class TestLifespan:
             mock_health_srv.stop.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_lifespan_closes_valkey_client_when_ping_fails(self) -> None:
-        """from_url() is lazy — ping() is what actually
-        opens the socket. If ping() raises (e.g. requirepass with a missing/
-        wrong VALKEY_PASSWORD), the client built by from_url() must still be
-        closed before the reference is dropped — otherwise the connection
-        pool and the socket ping() opened are never released."""
+    async def test_lifespan_keeps_the_valkey_client_and_retries_when_valkey_is_down_at_startup(self) -> None:
+        """A Valkey that does not answer at startup (a start-order race, or requirepass with a wrong
+        password) leaves the client in place with a generation bump owed: caching is bypassed and
+        health says so, and the background retry brings it back. The client is closed at shutdown."""
         from fastapi import FastAPI
 
         import insights.insights as _module
@@ -1179,7 +1177,7 @@ class TestLifespan:
         # from_url() succeeds (lazy) but the socket-opening ping() fails —
         # the exact AUTH-failure-under-requirepass scenario.
         mock_valkey = AsyncMock()
-        mock_valkey.ping = AsyncMock(side_effect=ConnectionError("NOAUTH Authentication required"))
+        mock_valkey.incr = AsyncMock(side_effect=ConnectionError("NOAUTH Authentication required"))
         mock_valkey.aclose = AsyncMock()
 
         async def fake_scheduler(*_args: object, **_kwargs: object) -> None:
@@ -1197,20 +1195,19 @@ class TestLifespan:
             patch.object(_module, "_scheduler_loop", side_effect=fake_scheduler),
         ):
             async with _module.lifespan(fake_app):
-                # Falls back to no caching, exactly like the from_url()-raises case.
-                assert _module._valkey is None
-                assert _module._cache is None
+                assert _module._valkey is mock_valkey
+                assert _module._cache is not None
+                assert _module._cache.bump_owed
+                assert _module._health_data(None)["cache"] == "bypassed"
+                mock_valkey.aclose.assert_not_awaited()
 
             mock_health_srv.stop.assert_called_once()
 
-        # The orphaned client (from the successful from_url()) must have
-        # been closed before _valkey was set to None.
         mock_valkey.aclose.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_lifespan_valkey_close_failure_on_ping_error_is_swallowed(self) -> None:
-        """A failure while cleaning up the orphaned client (aclose() itself
-        raising) must not prevent the graceful PostgreSQL-fallback path."""
+    async def test_lifespan_without_a_valkey_client_reports_the_cache_off(self) -> None:
+        """A client that cannot be built at all leaves caching off, and health says so."""
         from fastapi import FastAPI
 
         import insights.insights as _module
@@ -1236,10 +1233,6 @@ class TestLifespan:
         mock_config.schedule_hours = 24
         mock_config.milestone_years = [25, 50]
 
-        mock_valkey = AsyncMock()
-        mock_valkey.ping = AsyncMock(side_effect=ConnectionError("Valkey down"))
-        mock_valkey.aclose = AsyncMock(side_effect=RuntimeError("close also failed"))
-
         async def fake_scheduler(*_args: object, **_kwargs: object) -> None:
             await asyncio.sleep(100)
 
@@ -1251,13 +1244,13 @@ class TestLifespan:
             patch.object(_module, "HealthServer", return_value=mock_health_srv),
             patch.object(_module, "AsyncPostgreSQLPool", return_value=mock_pool),
             patch("httpx.AsyncClient", return_value=mock_http_client),
-            patch("valkey.asyncio.from_url", new_callable=AsyncMock, return_value=mock_valkey),
+            patch("valkey.asyncio.from_url", new_callable=AsyncMock, side_effect=ValueError("bad url")),
             patch.object(_module, "_scheduler_loop", side_effect=fake_scheduler),
         ):
             async with _module.lifespan(fake_app):
-                # Must not raise — the service still falls back cleanly.
                 assert _module._valkey is None
                 assert _module._cache is None
+                assert _module._health_data(None)["cache"] == "off"
 
 
 # ============================================================

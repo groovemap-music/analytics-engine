@@ -53,6 +53,29 @@ def parse_schedule_start(value: str | None) -> int | None:
     return hour * 60 + minute
 
 
+DEFAULT_MILESTONE_YEARS = (25, 30, 40, 50, 75, 100)
+
+
+def parse_milestone_years(value: str | None) -> tuple[int, ...]:
+    """Parse ``INSIGHTS_MILESTONE_YEARS``, the comma-separated anniversary milestones in whole years.
+
+    Unset or blank means 25, 30, 40, 50, 75 and 100. The result is sorted and free of duplicates.
+    Anything else that is not a comma-separated list of whole numbers of 1 or more is refused
+    rather than replaced by the default, because a typo would otherwise change which
+    anniversaries are reported without a word.
+    """
+    text = (value or "").strip()
+    if not text:
+        return DEFAULT_MILESTONE_YEARS
+    years: set[int] = set()
+    for part in text.split(","):
+        item = part.strip()
+        if not (item.isascii() and item.isdigit()) or int(item) < 1:
+            raise ValueError(f"INSIGHTS_MILESTONE_YEARS must be comma-separated whole numbers of years, 1 or more, got {text!r}")
+        years.add(int(item))
+    return tuple(sorted(years))
+
+
 def parse_computations(value: str | None) -> tuple[str, ...]:
     """Parse ``INSIGHTS_COMPUTATIONS``, the comma-separated computations the scheduler runs.
 
@@ -87,7 +110,7 @@ class InsightsConfig:
     # None to start the first cycle shortly after startup.
     schedule_start_minute: int | None = None
     computations: tuple[str, ...] = COMPUTATION_NAMES
-    milestone_years: tuple[int, ...] = (25, 30, 40, 50, 75, 100)
+    milestone_years: tuple[int, ...] = DEFAULT_MILESTONE_YEARS
     internal_secret: str | None = field(default=None, repr=False)
 
     @classmethod
@@ -110,11 +133,6 @@ class InsightsConfig:
             raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
 
         schedule_hours = parse_schedule_hours(getenv("INSIGHTS_SCHEDULE_HOURS"))
-        try:
-            parsed = sorted({int(year.strip()) for year in getenv("INSIGHTS_MILESTONE_YEARS", "25,30,40,50,75,100").split(",") if year.strip()})
-            milestone_years = tuple(parsed) if parsed else (25, 30, 40, 50, 75, 100)
-        except ValueError:
-            milestone_years = (25, 30, 40, 50, 75, 100)
         valkey_legacy_keys = (getenv("VALKEY_LEGACY_KEYS") or "read").strip().lower()
         if valkey_legacy_keys not in LEGACY_KEY_MODES:
             raise ValueError(f"VALKEY_LEGACY_KEYS must be one of {', '.join(LEGACY_KEY_MODES)}, got {valkey_legacy_keys!r}")
@@ -132,6 +150,6 @@ class InsightsConfig:
             schedule_hours=schedule_hours,
             schedule_start_minute=parse_schedule_start(getenv("INSIGHTS_SCHEDULE_START")),
             computations=parse_computations(getenv("INSIGHTS_COMPUTATIONS")),
-            milestone_years=milestone_years,
+            milestone_years=parse_milestone_years(getenv("INSIGHTS_MILESTONE_YEARS")),
             internal_secret=get_secret("INSIGHTS_INTERNAL_SECRET") or None,
         )

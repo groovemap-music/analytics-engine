@@ -139,6 +139,11 @@ class InsightsCache:
         """Whether a generation bump failed and has not yet been made good (the cache is bypassed)."""
         return self._bump_owed
 
+    @property
+    def state(self) -> str:
+        """``on`` while the cache serves, ``bypassed`` while a bump is owed or Valkey recently failed."""
+        return "bypassed" if self._bump_owed or self._in_cooldown() else "on"
+
     @staticmethod
     def versioned_key(key: str, generation: int) -> str:
         """Return ``key`` rewritten into ``generation``'s namespace.
