@@ -2,36 +2,60 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
-## Unreleased
+## v0.13.0 (2027-01-02)
 
 ### Release notes
 
-#### Breaking changes
+#### Before you upgrade
 
-- **An invalid `INSIGHTS_SCHEDULE_HOURS` stops startup.** Before, zero, a negative number, text or a decimal (`0`, `-3`, `six`, `2.5`) was silently replaced by `24`, so a typo changed the cycle without a word. Now the engine exits at startup with a message such as `INSIGHTS_SCHEDULE_HOURS must be a whole number of hours, 1 or more, got '2.5'`. What to do: set it to a whole number of hours (for example `6`), or unset it or leave it blank for the 24-hour default. Check the logs for the message if the engine does not come up after a deploy. Unset, blank and values with surrounding spaces behave as before.
-- **An invalid `INSIGHTS_MILESTONE_YEARS` stops startup.** Before, a list with any item that was not a whole number (`25,3O,50`, `abc`, `2.5`) was silently replaced by the default `25,30,40,50,75,100`, and `0`, negative numbers and empty items (`25,,50`, or `,` alone) were accepted or skipped without a word. Now every value that is not a comma-separated list of whole numbers of 1 or more is refused at startup with one line naming the setting. Unset or blank still means the default. An installation that carries one of the old, tolerated values (a typo, a trailing comma, a `0`) will not start until it is corrected, so check the value before upgrading.
-- **The four time settings are now checked at startup, and a bad one stops it.** `INSIGHTS_DATABASE_PROBE_TIMEOUT_S`, `INSIGHTS_RUNNING_STALE_AFTER_S`, `INSIGHTS_RETRY_BACKOFF_S` and the new `INSIGHTS_READ_DEADLINE_S` must be a number of seconds above 0 (unset or blank keeps the default). Before, text such as `abc` ended in a traceback at import, and `0`, a negative number, `nan` and `inf` were accepted in silence (a zero or `nan` limit fails every probe or read; `inf` never times out). Now each is refused with one line naming the setting. An installation that sets one of them to such a value will not start until it is corrected.
-- **A restart with `INSIGHTS_SCHEDULE_START` now runs what the last cycle owed, at once.** Before, it ran nothing until the next start time, so a run cut short by a deploy or crash left its remaining computations a day behind while health stayed green. Now, 30 seconds after startup, it runs every computation without a successful run since the last scheduled start (interrupted, failed, never started, or last run by an earlier cycle). A deploy at midday can therefore start the quick computations right away; plan deploys accordingly. `release_rarity` (1 to 1.5 hours of heavy reads) is included only when the restart is within 3 hours of that start (`RARITY_RESTART_WINDOW`); later it is logged, listed in `failed_computations`, and left for the next start time or `analytics-engine run-now release_rarity`. A fresh install (nothing yet in `insights.computation_log`) is unchanged: it waits for the first start time.
-- **An invalid PostgreSQL port stops startup.** Before, a port in `POSTGRES_HOST` or `POSTGRES_PORT` that was not a number was silently replaced by `5432`, and one outside `1` to `65535` was passed on to fail at connect time. Now the engine, `run-now` and both jobs stop with a message such as `POSTGRES_PORT must be an integer, got 'abc'`. Blank still means `5432`. Check both settings before upgrading.
-- **The tracebacks of a failed cycle and of a failed embeddings or similar-artists job are now in the log field `traceback`, as text.** Before, they were a structured list in the field `exception`. Change any log query that reads it.
-- **The cycle order changed.** `activity_summary` runs first (it does not use catalog-api) and `release_rarity` last. A quick computation that fails is retried, up to three times on the backoff, before the rarity walk starts.
-- **`failed_computations` in the health response now also lists owed computations**, those with no success since the last scheduled cycle (or, without a start time, none within the interval, including right after a first start until they have run), and a failure appears as it happens, not when the pass ends. The health `status` and the HTTP code do not depend on it: a non-empty list does not make the health check fail. `last_computation` advances only when nothing is failing or owed.
+Each setting below now stops the start when its value is invalid, with one log line that names it. Before, most bad values were silently replaced or accepted, so a typo you never noticed can keep this version from starting. Unset or blank still means the default.
 
-### Fix
+| Setting | Accepted | Default |
+| --- | --- | --- |
+| `INSIGHTS_SCHEDULE_HOURS` | a whole number of hours, `1` or more | `24` |
+| `INSIGHTS_MILESTONE_YEARS` | whole numbers of years, `1` or more, separated by commas; no empty items, so no trailing comma | `25,30,40,50,75,100` |
+| `INSIGHTS_DATABASE_PROBE_TIMEOUT_S` | a number of seconds above `0`; not `nan` or `inf` | `3` |
+| `INSIGHTS_RUNNING_STALE_AFTER_S` | the same | `21600` (6 hours) |
+| `INSIGHTS_RETRY_BACKOFF_S` | the same | `60` |
+| `INSIGHTS_READ_DEADLINE_S` (new) | the same | `5` |
+| `POSTGRES_PORT`, and a port written in `POSTGRES_HOST` | a whole number from `1` to `65535` | `5432` |
 
-- The shared runtime moves from python-libraries `a813144` (0.1.0) to v0.4.0, and `psycopg` from 3.3.5 to 3.3.11. Credentials are removed from every connection error the runtime logs, and from every exception text this service logs, stores in `insights.computation_log` or prints. If building the health answer itself fails, the listener on port 8009 answers 503 with `"error": "health_check_failed"` instead of the exception text, and the cause is in the log.
-- `GET /health` on port 8008 now answers within `INSIGHTS_DATABASE_PROBE_TIMEOUT_S` against a PostgreSQL that accepts the connection and never answers; it used to hang for minutes while the driver cleaned up. Read endpoints have one overall deadline, `INSIGHTS_READ_DEADLINE_S` (default 5 s), and answer `503 Database unavailable` instead of hanging for 16 to 20 s. A timed-out probe is shared, so a paused database leaves one probe winding down, not one per request.
-- A Valkey that does not answer at startup no longer leaves caching off until the next restart: the client is kept and the existing background retry brings caching back once Valkey answers. The health response gains a `cache` field (`on`, `bypassed` or `off`) and the startup log says the cache is off; it is information only and never changes `status`. Other consumers of the health response must ignore fields they do not know.
-- Every configuration error now stops the start with one logged line and no traceback (before, `INSIGHTS_SCHEDULE_HOURS=2.5` printed a 20-line traceback), and `just dev-up` names the setting to change when a port is taken.
-- Documentation: `last_computation`, the health time bound, and the counts of computations (twelve) now match the code.
-- A revoked consent now leaves all 90 served days of the activity summary at the next run, not only the last seven. Rows older than 90 days are deleted at the first run after the upgrade, and the response cache key carries the date.
-- A Genre Atlas laid out from a partial read no longer stays wrong for the month: a run that finds 5% or more of the stored styles missing from the month's layout lays it out again (fewer are new styles and wait for next month), and a read far smaller than what is stored or in last month's map is refused. A month already laid out is recorded `kept_previous`, not `completed`, so `/status` no longer shows a new `last_computed` for an unchanged map. Clients that switch on the status value need to accept `kept_previous`: graph-explorer counts only `completed` and `never_run` as healthy, so it needs the release that accepts `kept_previous`.
+- **Check `POSTGRES_PORT` even if `POSTGRES_HOST` already contains a port.** Both are checked. The embeddings and similar-artists jobs check them too.
+- **`INSIGHTS_READ_DEADLINE_S` is the only new setting.** It is the longest a read endpoint may take before it answers `503` with `Database unavailable`.
+- **Upgrade graph-explorer to v0.11.0 first.** It is the first version that shows `running` and `kept_previous` as healthy. Older versions report an issue in the Insights footer for both, and the Genre Atlas is now `kept_previous` on most days.
+- **With `INSIGHTS_SCHEDULE_START`, a restart now catches up.** 30 seconds after startup it runs every computation that has not succeeded since the last scheduled start, so a midday deploy can start work at midday. The long `release_rarity` run (1 to 1.5 hours) is included only within 3 hours of that start; later it waits for the next one. A fresh install still waits for its first start time.
+- **Log queries: read `traceback` instead of `exception`** for a failed cycle, embeddings job or similar-artists job. It is now text, not a list.
+- **Health checks:** if building the health answer itself fails, port 8009 answers `503` with `"error": "health_check_failed"` and no longer shows the exception text; the cause is in the log. Health answers also have a new field, `cache` (`on`, `bypassed` or `off`), which never changes `status`.
+- **`failed_computations` in the health answer now also lists computations that are due but have not run yet**, and shows a failure as it happens. If you alert on it, expect entries shortly after a restart. It does not change `status` or the HTTP code.
+
+#### What changes when you use it
+
+- **Withdrawn consent reaches all 90 days of the activity summary** at the next run, not only the last seven. Rows older than 90 days are deleted at the first run after the upgrade.
+- **You can run computations at once** with `analytics-engine run-now (--all | NAME ...)`, next to the running engine. To apply a withdrawn consent right away, use `analytics-engine run-now activity_summary`. See [Running computations now](docs/operations.md#running-computations-now).
+- **A Genre Atlas drawn from incomplete data repairs itself** at the next run instead of staying wrong for the month. An unchanged map no longer gets a new `last_computed` date.
+- **Quick results no longer wait behind the long one.** The activity summary runs first and `release_rarity` last, after up to three retries of anything quick that failed.
+
+#### Fixes
+
+- `GET /health` on port 8008 and the read endpoints answer in time when PostgreSQL accepts a connection but never replies. Before, health could hang for minutes and reads for 16 to 20 seconds.
+- Caching comes back by itself when Valkey was not reachable at startup. Before, it stayed off until the next restart.
+- Passwords are removed from the errors this service logs, prints or stores in `insights.computation_log`.
+- `just dev-up` names the setting to change when a port is taken.
+- urllib3 2.8.1 fixes four security problems, among them CVE-2026-141414. The shared runtime is now python-libraries v0.4.0, with psycopg 3.3.11.
 
 ### Feat
 
-- Refuse an invalid `INSIGHTS_SCHEDULE_HOURS` at startup, following the same rule as `INSIGHTS_SCHEDULE_START`.
-- `analytics-engine run-now (--all | NAME ...)` runs computations at once, beside the running engine, under a per-computation database lock shared with the scheduler (a busy computation is reported and exits 1). For a consent revocation: `analytics-engine run-now activity_summary`. The engine reads `insights.computation_log`, so a run made this way leaves `failed_computations` and is not retried. Exit 3 means the computations ran but the cache could not be told.
-- A restart no longer marks a `running` row `interrupted` while its computation's lock is held (a `run-now` in another container).
+- **deps**: move the shared runtime to python-libraries v0.4.0
+- **insights**: run computations on demand, finish what a restart cut short, report failures live
+- **insights**: refuse an invalid INSIGHTS_SCHEDULE_HOURS at startup
+
+### Fix
+
+- **insights**: check the four time settings at startup and refuse a bad one
+- **deps**: update urllib3 to 2.8.1
+- **insights**: keep health and reads within their time limit, recover the cache after a late Valkey, refuse bad settings
+- **insights**: lay the Genre Atlas out again when a partial read left styles out
+- **insights**: summarise every servable activity day so a revocation reaches it
 
 ## v0.12.0 (2026-12-25)
 
