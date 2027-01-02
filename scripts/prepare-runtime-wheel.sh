@@ -4,7 +4,7 @@ set -euo pipefail
 # Stages the two first-party git dependencies as wheels (they are not on an index, so they
 # cannot appear in the hash-pinned requirements export): the python-libraries runtime and
 # the database-schema release helpers similar-artist publication imports at runtime.
-expected="a81314453ac6d72870d415567d0fac330e5a9278"
+expected="767308d482e39b00ad5d956515f02264da8b251b"
 schema_expected="c3a76c9971e7c781d028ba4b488e0073793e755d"
 checkouts=()
 resolved=

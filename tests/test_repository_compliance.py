@@ -120,7 +120,7 @@ def test_actual_checker_rejects_stale_or_foreign_runtime_wheel_pin(monkeypatch: 
     fixture_path = ROOT / "scripts/prepare-runtime-wheel.sh"
     original_read = Path.read_text
     original = original_read(fixture_path)
-    expected = "a81314453ac6d72870d415567d0fac330e5a9278"
+    expected = "767308d482e39b00ad5d956515f02264da8b251b"
     assert expected in original
     fixture = original.replace(expected, replacement)
 

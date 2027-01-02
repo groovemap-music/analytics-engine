@@ -111,7 +111,6 @@ import scipy
 import structlog
 from common import (
     AsyncPostgreSQLPool,
-    describe_exception,
     parse_postgres_host_port,
     setup_logging,
     setup_telemetry,
@@ -121,6 +120,7 @@ from common.config import _build_postgres_connstr, get_secret
 from psycopg.types.string import BytesBinaryDumper
 
 from insights.embeddings import Adjacency, AdjacencyBuilder, FastRPConfig, NodeIndex, fastrp, node_keys
+from insights.errors import describe_exception, redacted_traceback
 from insights.similar_artists import run_similar_artists
 from insights.telemetry import computation_span, record_computation, record_embedding_pipeline_failure, record_embedding_rows_written
 
@@ -908,8 +908,8 @@ def main() -> None:  # pragma: no cover -- exercised through _run/run_embedding_
     try:
         config = EmbeddingPipelineConfig.from_env()
         result = asyncio.run(_run(config))
-    except Exception:
-        logger.exception("❌ Embedding pipeline run failed")
+    except Exception as error:
+        logger.error("❌ Embedding pipeline run failed", traceback=redacted_traceback(error))
         shutdown_telemetry()
         sys.exit(1)
     logger.info("✅ Embedding pipeline run complete", model_version=result.model_version, rows_written=result.rows_written, skipped=result.skipped)

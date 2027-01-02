@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Concatenate, Final, ParamSpec, cast
 import httpx
 import psycopg
 import structlog
-from common import describe_exception
 from psycopg.types.json import Jsonb
 
 from insights.activity import PRODUCT_ANALYTICS, read_events, read_impressions
@@ -39,6 +38,7 @@ from insights.catalog_api_contract import (
     STYLE_YEAR_COUNTS_MAX_PROCESSING_SECONDS,
     STYLE_YEAR_COUNTS_PATH,
 )
+from insights.errors import describe_exception
 from insights.models import ReleaseRarity
 from insights.style_atlas import Sector, build_layout, hull_check, movement, style_positions
 from insights.style_lifecycle import last_complete_year, style_lifecycles
