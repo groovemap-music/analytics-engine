@@ -26,7 +26,6 @@ from common import (
     AsyncPostgreSQLPool,
     DatabaseUnavailableError,
     HealthServer,
-    describe_exception,
     instrument_fastapi_app,
     instrument_httpx,
     parse_postgres_host_port,
@@ -62,6 +61,7 @@ from insights.config import (
     DEFAULT_RUNNING_STALE_AFTER_S,
     InsightsConfig,
 )
+from insights.errors import describe_exception, redact_secrets, redacted_traceback
 from insights.models import (
     ActivitySummaryItem,
     AnniversaryItem,
@@ -592,8 +592,8 @@ async def _run_cycle(
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("❌ Scheduler: computation cycle failed")
+        except Exception as error:
+            logger.error("❌ Scheduler: computation cycle failed", traceback=redacted_traceback(error))
             errors = dict.fromkeys(pending, "cycle failed") if pending is not None else {"*": "cycle failed"}
             deferred = []
 
@@ -835,8 +835,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     try:
         _config = InsightsConfig.from_env()
     except ValueError as error:
-        logger.critical(f"❌ Analytics engine cannot start: {error}")
-        raise StartupError(str(error)) from error
+        reason = redact_secrets(str(error))
+        logger.critical(f"❌ Analytics engine cannot start: {reason}")
+        raise StartupError(reason) from error
     _apply_timings(_config)
     _loop = asyncio.get_running_loop()
     _schema_verified = False

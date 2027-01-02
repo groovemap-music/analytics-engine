@@ -34,6 +34,7 @@ import structlog
 from common import setup_logging
 
 from insights.embedding_pipeline import EMBEDDING_PIPELINE_LOCK_KEY
+from insights.errors import describe_exception, redacted_traceback
 from insights.postgres_job_env import require_postgres_job_env
 from insights.similar_artists import (
     DEFAULT_CHECKPOINT_EVERY_S,
@@ -424,10 +425,7 @@ async def run_job(
 
 def failed_status(error: BaseException, elapsed_s: float) -> JobStatus:
     code = EXIT_USAGE if isinstance(error, UsageError) else EXIT_FAILED
-    detail = str(error)
-    return JobStatus(
-        status="failed", exit_code=code, elapsed_s=round(elapsed_s, 1), error=f"{type(error).__name__}: {detail}" if detail else type(error).__name__
-    )
+    return JobStatus(status="failed", exit_code=code, elapsed_s=round(elapsed_s, 1), error=describe_exception(error))
 
 
 def emit_status(status: JobStatus, status_file: Path | None) -> None:
@@ -485,7 +483,7 @@ def main(argv: list[str] | None = None, *, run: Callable[[argparse.Namespace, Pa
         status = asyncio.run((run or _connect_and_run)(args, spool_root, deadline))
         status = replace(status, elapsed_s=round(time.monotonic() - started, 1))
     except Exception as error:
-        logger.exception("❌ Similar-artist run failed")
+        logger.error("❌ Similar-artist run failed", traceback=redacted_traceback(error))
         status = failed_status(error, time.monotonic() - started)
     logger.info(
         "🏁 Similar-artist run finished",

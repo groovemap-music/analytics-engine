@@ -25,9 +25,10 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from common import describe_exception, setup_logging
+from common import setup_logging
 
 from insights.computations import BUSY_MESSAGE, COMPUTATION_NAMES, computation_lock, run_all_computations
+from insights.errors import describe_exception
 
 
 if TYPE_CHECKING:
